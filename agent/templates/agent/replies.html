@@ -1,0 +1,49 @@
+{% extends "agent/base.html" %}
+{% block title %}Replies{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Replies</h1><div class="sub">Every reply that came in, newest first. Answers are drafted for you and are never sent until you approve them.</div></div></div>
+<div class="row" style="margin:-6px 0 16px;flex-wrap:wrap">
+  {% for key, label, n in tabs %}<a class="btn sm {% if key == tab %}primary{% endif %}" href="?tab={{ key }}">{{ label }} ({{ n }})</a>{% endfor %}
+</div>
+<div class="grid" style="gap:12px">
+{% for c in cards %}
+  <div class="card" id="r{{ c.m.pk }}">
+    <div class="spread" style="align-items:flex-start">
+      <div>
+        <h3><a href="{% url 'lead_detail' c.lead.pk %}">{{ c.lead.name }}</a></h3>
+        <div class="muted small">{{ c.lead.category }}{% if c.lead.city %} · {{ c.lead.city }}{% endif %}{% if c.lead.campaign %} · Campaign {{ c.lead.campaign.key }}{% if c.lead.pitch %} ({{ c.lead.pitch }}){% endif %}{% endif %} · {{ c.lead.email }}</div>
+      </div>
+      <div class="small" style="text-align:right">
+        <span class="pill {% if c.m.classification == 'interested' %}interested{% elif c.m.classification == 'question' or c.m.classification == 'not_now' %}qualified{% endif %}">{{ c.label }}</span>
+        <div class="muted" style="margin-top:3px">{{ c.m.received_at|default:c.m.created_at|date:"D j M, g:ia" }}</div>
+        {% if c.lead.call_booked_at %}<div style="margin-top:3px"><span class="pill interested">Call booked</span></div>{% endif %}
+      </div>
+    </div>
+    {% if c.m.summary %}<div class="small" style="margin-top:8px"><b>In short:</b> {{ c.m.summary }}</div>{% endif %}
+    <div style="margin-top:8px;white-space:pre-wrap;border-left:3px solid rgba(198,244,50,.5);padding-left:10px">{{ c.m.body|truncatechars:1500 }}</div>
+    {% if c.ours %}<details style="margin-top:8px"><summary class="small muted">What we sent ({{ c.ours.subject }})</summary><div class="small muted" style="white-space:pre-wrap;margin-top:6px">{{ c.ours.body|truncatechars:1200 }}</div></details>{% endif %}
+    <div class="row" style="margin-top:10px;flex-wrap:wrap">
+      {% if c.answer %}
+        {% if c.answer.status == "draft" %}<a class="btn primary sm" href="{% url 'outbox' %}">Answer drafted: approve it</a>
+        {% elif c.answer.status == "approved" %}<span class="pill qualified">Answer approved, sending</span>
+        {% elif c.answer.status == "sent" %}<span class="pill interested">Answered {{ c.answer.sent_at|date:"j M" }}</span>
+        {% else %}<span class="pill">Answer {{ c.answer.get_status_display|lower }}</span>{% endif %}
+      {% else %}<span class="muted small">No answer drafted for this kind of reply.</span>{% endif %}
+      {% if not c.lead.call_booked_at %}
+      <form method="post" action="{% url 'lead_action' c.lead.pk %}">{% csrf_token %}<input type="hidden" name="next" value="replies"><button class="btn sm" name="action" value="call_booked">Call booked</button></form>
+      {% endif %}
+      <form method="post" action="{% url 'reply_reclassify' c.m.pk %}" class="row">{% csrf_token %}<input type="hidden" name="tab" value="{{ tab }}">
+        <select name="category" style="max-width:170px">{% for key, label in choices %}<option value="{{ key }}" {% if key == c.m.classification %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+        <button class="btn sm ghost">Change label</button>
+      </form>
+    </div>
+  </div>
+{% empty %}<div class="card">No replies here yet. When a business answers an email, it shows up on this page.</div>
+{% endfor %}
+</div>
+{% if page.has_other_pages %}<div class="row" style="margin-top:14px">
+  {% if page.has_previous %}<a class="btn sm" href="?tab={{ tab }}&page={{ page.previous_page_number }}">Newer</a>{% endif %}
+  <span class="muted small">Page {{ page.number }} of {{ page.paginator.num_pages }}</span>
+  {% if page.has_next %}<a class="btn sm" href="?tab={{ tab }}&page={{ page.next_page_number }}">Older</a>{% endif %}
+</div>{% endif %}
+{% endblock %}

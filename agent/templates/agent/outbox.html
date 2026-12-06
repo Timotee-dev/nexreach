@@ -22,6 +22,8 @@
     <span class="pill">{{ m.get_kind_display }}</span>
   </div>
   {% if m.lead.hook and m.kind == 'initial' %}<div class="small muted" style="margin:6px 0">Why them: {{ m.lead.fit_reason }}</div>{% endif %}
+  {% if m.error %}<div class="flash error" style="margin:8px 0">{{ m.error }}</div>{% endif %}
+  {% if m.lead.observation %}<div class="small muted" style="margin:6px 0">Opens with: {{ m.lead.observation }} · pitch: {{ m.lead.pitch }}</div>{% endif %}
   <label>Subject</label><input name="subject" value="{{ m.subject }}">
   <label>Email</label><textarea name="body" rows="11">{{ m.body }}</textarea>
   <div class="row" style="margin-top:12px">

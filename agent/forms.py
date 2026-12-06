@@ -1,6 +1,6 @@
 from django import forms
 
-from .models import AgentConfig, Lead
+from .models import AgentConfig, Campaign, Lead
 
 
 class StyledMixin:
@@ -14,7 +14,7 @@ class StyledMixin:
 class ConfigForm(StyledMixin, forms.ModelForm):
     class Meta:
         model = AgentConfig
-        exclude = ["discovery_cursor", "gigs_checked_at", "remotive_checked_at", "gig_source_pauses", "claude_paused_until"]
+        exclude = ["discovery_cursor", "gigs_checked_at", "remotive_checked_at", "gig_source_pauses", "claude_paused_until", "last_weekly_report"]
 
 
 class LeadForm(StyledMixin, forms.ModelForm):
@@ -29,3 +29,10 @@ class LeadContactForm(forms.ModelForm):
         model = Lead
         fields = ["email", "phone", "notes"]
         widgets = {"notes": forms.Textarea(attrs={"rows": 3})}
+
+
+class CampaignForm(StyledMixin, forms.ModelForm):
+    class Meta:
+        model = Campaign
+        exclude = ["key", "started_at", "paused_reason", "created_at"]
+        widgets = {"markets": forms.CheckboxSelectMultiple}

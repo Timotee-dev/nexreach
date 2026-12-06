@@ -1,0 +1,68 @@
+# Render blueprint: a web service (the dashboard), a worker (the agent) and a database.
+# Secrets (Gmail App Passwords, the AI key) are NOT in this file: you add them in Render's Environment tab.
+databases:
+  - name: nexreach-db
+    plan: basic-256mb
+
+services:
+  - type: web
+    name: nexreach-dashboard
+    runtime: python
+    buildCommand: ./build.sh
+    startCommand: gunicorn config.wsgi --workers 2 --timeout 120
+    envVars: &shared
+      - key: DEBUG
+        value: "False"
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase: {name: nexreach-db, property: connectionString}
+      - key: ALLOWED_HOSTS
+        value: ".onrender.com"
+      - key: CSRF_TRUSTED_ORIGINS
+        value: "https://*.onrender.com"
+      - key: LLM_BACKEND
+        value: openai
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: LLM_MODEL
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: GMAIL_ADDRESS
+        sync: false
+      - key: GMAIL_APP_PASSWORD
+        sync: false
+      - key: GMAIL_ADDRESS_2
+        sync: false
+      - key: GMAIL_APP_PASSWORD_2
+        sync: false
+      - key: GMAIL_ADDRESS_3
+        sync: false
+      - key: GMAIL_APP_PASSWORD_3
+        sync: false
+      - key: GMAIL_ADDRESS_4
+        sync: false
+      - key: GMAIL_APP_PASSWORD_4
+        sync: false
+      - key: GMAIL_ADDRESS_5
+        sync: false
+      - key: GMAIL_APP_PASSWORD_5
+        sync: false
+      - key: FOURSQUARE_API_KEY
+        sync: false
+      - key: DJANGO_SUPERUSER_USERNAME
+        sync: false
+      - key: DJANGO_SUPERUSER_EMAIL
+        sync: false
+      - key: DJANGO_SUPERUSER_PASSWORD
+        sync: false
+
+  - type: worker
+    name: nexreach-agent
+    runtime: python
+    buildCommand: pip install -r requirements-server.txt
+    startCommand: python manage.py run_agent
+    envVars: *shared

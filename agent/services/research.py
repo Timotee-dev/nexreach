@@ -225,7 +225,7 @@ def gather(lead: Lead, country_code: str | None = None, timeout: int = 20) -> di
     """Collect facts about the lead without using Claude."""
     country_code = country_code or lead.calling_code
     facts = {"has_website": bool(lead.website), "signals": [], "text": "", "title": "", "emails": [], "phones": [],
-             "whatsapp": [], "socials": {}}
+             "whatsapp": [], "socials": {}, "ltd": False, "no_solicit": False, "site_emails": []}
     if not lead.website:
         facts["signals"].append("No website listed — customers can only find them on maps or social media.")
         return facts
@@ -250,6 +250,8 @@ def gather(lead: Lead, country_code: str | None = None, timeout: int = 20) -> di
     facts["phones"] = find_phones(html, country_code)
     facts["whatsapp"] = find_whatsapp_numbers(html, country_code)
     facts["socials"] = find_socials(html)
+    from .campaigns import legal_hints
+    hints = legal_hints(html)
 
     # Look on contact/about pages (the ones the site links to first) for whatever is still missing.
     if not facts["emails"] or not facts["phones"] or not facts["socials"]:
@@ -266,6 +268,8 @@ def gather(lead: Lead, country_code: str | None = None, timeout: int = 20) -> di
                 continue
             if sub.status_code >= 400:
                 continue
+            sub_hints = legal_hints(sub.text)
+            hints = {k: hints[k] or sub_hints[k] for k in hints}
             if not facts["emails"]:
                 facts["emails"] = find_emails(sub.text, domain)
             if not facts["phones"]:
@@ -274,6 +278,8 @@ def gather(lead: Lead, country_code: str | None = None, timeout: int = 20) -> di
                 facts["whatsapp"] = find_whatsapp_numbers(sub.text, country_code)
             for network, url_ in find_socials(sub.text).items():
                 facts["socials"].setdefault(network, url_)
+    facts.update(hints)
+    facts["site_emails"] = list(facts["emails"])
     return facts
 
 
@@ -393,7 +399,8 @@ def _apply_result(lead: Lead, facts: dict, result: dict, config: AgentConfig) ->
     lead.research_summary = str(result.get("summary", ""))[:2000]
     lead.hook = str(result.get("hook", ""))[:1000]
     lead.researched_at = timezone.now()
-    lead.scan_cache = {}
+    if not lead.campaign_id:
+        lead.scan_cache = {}
     if lead.fit_score < config.min_fit_score:
         lead.status = Lead.Status.DISQUALIFIED
     elif not lead.email:
@@ -410,8 +417,15 @@ def research_many(leads: list[Lead], config: AgentConfig | None = None) -> int:
     If Claude's answer doesn't cover everyone, the rest are researched one by one."""
     config = config or AgentConfig.get()
     done = 0
-    for start in range(0, len(leads), BATCH_SIZE):
-        chunk = leads[start:start + BATCH_SIZE]
+    leads = sorted(leads, key=lambda l: l.campaign_id or 0)  # a batch never mixes campaigns (different offer and ideal customer)
+    chunks = []
+    for lead in leads:
+        if chunks and len(chunks[-1]) < BATCH_SIZE and chunks[-1][0].campaign_id == lead.campaign_id:
+            chunks[-1].append(lead)
+        else:
+            chunks.append([lead])
+    for chunk in chunks:
+        campaign = chunk[0].campaign if chunk[0].campaign_id else None
         facts = [_facts_for(lead) for lead in chunk]
         blocks = []
         for i, (lead, f) in enumerate(zip(chunk, facts), 1):
@@ -423,7 +437,9 @@ def research_many(leads: list[Lead], config: AgentConfig | None = None) -> int:
                 f"Website text: {(f.get('text') or '(none)')[:700]}"
             )
         data = llm.ask_json(BATCH_PROMPT.format(
-            company=config.company_name, offer=config.offer, icp=config.ideal_customer,
+            company=campaign.company_name if campaign else config.company_name,
+            offer=(campaign.offer_primary + (f"\nOR: {campaign.offer_secondary}" if campaign.offer_secondary else "")) if campaign else config.offer,
+            icp=(campaign.icp or config.ideal_customer) if campaign else config.ideal_customer,
             n=len(chunk), businesses="\n\n".join(blocks),
         ), llm.cheap())
         by_index = {}
@@ -569,8 +585,19 @@ def scan_contacts(config: AgentConfig | None = None, limit: int | None = None, w
         changed = apply_contacts(lead, facts)
         found += int("email" in changed)
         lead.contacts_checked_at = timezone.now()
-        lead.scan_cache = {k: facts.get(k) for k in ("signals", "text", "title", "has_website", "site_down")}
-        if not lead.email and not lead.phone and not lead.socials:
+        from .response_test import channels_from
+        lead.site_channels, lead.site_channels_checked_at = channels_from(facts), timezone.now()
+        lead.scan_cache = {k: facts.get(k) for k in ("signals", "text", "title", "has_website", "site_down", "ltd",
+                                                      "no_solicit", "site_emails")}
+        why_not = ""
+        if lead.campaign_id:
+            from .campaigns import assign
+            why_not = assign(lead, facts)
+        if why_not:
+            lead.status = Lead.Status.DISQUALIFIED
+            lead.fit_reason = why_not
+            lead.scan_cache = {}
+        elif not lead.email and not lead.phone and not lead.socials:
             lead.status = Lead.Status.DISQUALIFIED
             lead.fit_reason = "No email, phone or social account found."
             lead.scan_cache = {}

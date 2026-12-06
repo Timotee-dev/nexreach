@@ -65,6 +65,13 @@ def is_agency(category: str) -> bool:
     return any(w in c for w in AGENCY_WORDS)
 
 
+def tag_label(tag: str) -> str:
+    """Readable sector name for a search tag (craft=roofer -> roofer; name~... -> aesthetic clinic)."""
+    if tag.startswith("name~"):
+        return "aesthetic clinic"
+    return tag.split("=", 1)[-1].replace("_", " ")
+
+
 class Market(models.Model):
     """A country you sell into: its cities, time zone, phone code and currency."""
 
@@ -102,10 +109,97 @@ class Market(models.Model):
             return timezone.localtime()
 
 
+class Campaign(models.Model):
+    """One focused outreach campaign: a niche, its countries, its own Gmail inbox and its own rules."""
+
+    key = models.SlugField(max_length=20, unique=True, help_text="Short label, e.g. A or B.")
+    name = models.CharField(max_length=80)
+    active = models.BooleanField(default=True)
+    paused = models.BooleanField(default=False, help_text="Paused campaigns find, research, draft and send nothing.")
+    paused_reason = models.CharField(max_length=300, blank=True)
+
+    inbox = models.EmailField(blank=True, help_text="The Gmail address this campaign sends from (must be in your .env).")
+    extra_inboxes = models.TextField(blank=True, help_text="More Gmail addresses for this campaign, one per line. Each sends up to the daily cap on its own, so volume grows with each inbox.")
+    sender_name = models.CharField(max_length=100, default="Nexora")
+    company_name = models.CharField(max_length=100, default="Nexlab")
+    signature = models.TextField(blank=True, help_text="Sign-off. Include the ONE link you want in the email (the body has none).")
+    alert_email = models.EmailField(blank=True, help_text="Where interested-reply alerts, safety alerts and the Sunday report are emailed.")
+
+    niche_tags = models.TextField(help_text="What to search for, one per line: OpenStreetMap tags like craft=roofer, or niche=med spa.")
+    markets = models.ManyToManyField("Market", blank=True, related_name="campaigns")
+    icp = models.TextField(blank=True, help_text="Who counts as a good fit; Claude uses this to qualify businesses.")
+
+    pitch_split = models.BooleanField(default=False, help_text="Choose website or automation for each business (about half each).")
+    pitch_primary = models.CharField(max_length=20, default="website")
+    pitch_secondary = models.CharField(max_length=20, default="automation", blank=True)
+    offer_primary = models.TextField(blank=True)
+    offer_secondary = models.TextField(blank=True)
+
+    daily_cap = models.PositiveIntegerField(default=35, help_text="Max emails a day from this inbox, follow-ups included.")
+    send_hour_start = models.PositiveSmallIntegerField(default=9)
+    send_hour_end = models.PositiveSmallIntegerField(default=11, help_text="Stop at this hour (exclusive), in the recipient's time.")
+    region_shares = models.CharField(max_length=30, default="15,10,10", help_text="Daily split: UK/UAE, US East, US West & Canada. Unused slots move down.")
+    followup_days = models.CharField(max_length=30, default="3,7", help_text="Days after the first email for each follow-up.")
+    max_words = models.PositiveSmallIntegerField(default=90)
+    auto_approve_after_week1 = models.BooleanField(default=False, help_text="After the first week, send without your approval. Leave off to keep approving.")
+    started_at = models.DateTimeField(null=True, blank=True)
+    health_from = models.DateTimeField(null=True, blank=True, help_text="The bounce check only counts emails sent after this. Set each time you resume a paused campaign.")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["key"]
+
+    def __str__(self):
+        return f"{self.key}: {self.name}"
+
+    @property
+    def inbox_list(self):
+        """Every inbox this campaign sends from: the main one, then the extras."""
+        out = []
+        for a in [self.inbox] + self.extra_inboxes.splitlines():
+            a = a.strip()
+            if a and a.lower() not in [x.lower() for x in out]:
+                out.append(a)
+        return out
+
+    @property
+    def tag_list(self):
+        return [t.strip() for t in self.niche_tags.splitlines() if t.strip()]
+
+    @property
+    def schedule(self):
+        days = [int(x) for x in self.followup_days.replace(" ", "").split(",") if x.isdigit()]
+        return sorted(days) or [3, 7]
+
+    @property
+    def shares(self):
+        nums = [int(x) for x in self.region_shares.replace(" ", "").split(",") if x.isdigit()][:3]
+        return (nums + [0, 0, 0])[:3] if nums else [15, 10, 10]
+
+    @property
+    def pitches(self):
+        return [self.pitch_primary] + ([self.pitch_secondary] if self.pitch_split and self.pitch_secondary else [])
+
+    def offer_for(self, pitch: str) -> str:
+        return self.offer_secondary if (self.pitch_split and pitch == self.pitch_secondary) else self.offer_primary
+
+    def within_window(self, local_now) -> bool:
+        return local_now.weekday() < 5 and self.send_hour_start <= local_now.hour < self.send_hour_end
+
+    def in_week_one(self) -> bool:
+        return not self.started_at or timezone.now() < self.started_at + datetime.timedelta(days=7)
+
+    def is_live(self) -> bool:
+        return self.active and not self.paused
+
+
 class AgentConfig(models.Model):
     """Single row holding everything the agent needs to know about you."""
 
     agent_enabled = models.BooleanField(default=True, help_text="Untick to pause the agent loop.")
+    response_test_enabled = models.BooleanField(default=True, help_text="Build the daily response-test list on the Direct messages page. You send those messages by hand; NexReach never does.")
+    legacy_sending = models.BooleanField(default=False, help_text="Also send emails for leads that belong to no campaign (the old general campaign). Off while campaigns run.")
+    last_weekly_report = models.DateTimeField(null=True, blank=True)
     claude_paused_until = models.DateTimeField(null=True, blank=True, help_text="Set automatically when your Claude usage limit is reached; Claude work waits until then.")
 
     # Who you are
@@ -270,6 +364,11 @@ class AgentConfig(models.Model):
         return self.send_hour_start <= now.hour < self.send_hour_end
 
     def lead_local_now(self, lead):
+        if lead.timezone:
+            try:
+                return timezone.now().astimezone(ZoneInfo(lead.timezone))
+            except (ZoneInfoNotFoundError, ValueError):
+                pass
         if lead.market_id:
             return lead.market.local_now()
         try:
@@ -285,6 +384,9 @@ class AgentConfig(models.Model):
     @staticmethod
     def focus_filter():
         """Leads the agent works on: those in enabled markets, gig posts, and ones you added by hand."""
+        if Campaign.objects.filter(active=True).exists():  # campaign mode: only live campaigns' leads
+            return (models.Q(campaign__active=True, campaign__paused=False) | models.Q(source="manual")
+                    | models.Q(kind="gig"))
         return models.Q(source="manual") | models.Q(market__enabled=True) | models.Q(kind="gig")
 
 
@@ -292,8 +394,9 @@ class SearchRun(models.Model):
     """One search (one sector in one city), so each search's email yield can be measured."""
 
     market = models.ForeignKey("Market", null=True, blank=True, on_delete=models.SET_NULL)
+    campaign = models.ForeignKey("Campaign", null=True, blank=True, on_delete=models.SET_NULL)
     city = models.CharField(max_length=120)
-    tag = models.CharField(max_length=80)
+    tag = models.CharField(max_length=200)
     businesses = models.PositiveIntegerField(default=0)
     reported = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -306,7 +409,7 @@ class SearchRun(models.Model):
 
     @property
     def sector(self):
-        return self.tag.split("=", 1)[-1].replace("_", " ")
+        return tag_label(self.tag)
 
 
 class Lead(models.Model):
@@ -362,6 +465,14 @@ class Lead(models.Model):
     email_found_at = models.DateTimeField(null=True, blank=True, db_index=True)
     scan_cache = models.JSONField(default=dict, blank=True)
 
+    campaign = models.ForeignKey("Campaign", null=True, blank=True, on_delete=models.SET_NULL, related_name="leads")
+    site_channels = models.JSONField(default=dict, blank=True, help_text="Instagram / WhatsApp links found on their OWN website.")
+    site_channels_checked_at = models.DateTimeField(null=True, blank=True)
+    pitch = models.CharField(max_length=20, blank=True, db_index=True, help_text="Which offer this business gets (one only).")
+    timezone = models.CharField(max_length=64, blank=True, help_text="The business's own time zone, for send windows.")
+    observation = models.TextField(blank=True, help_text="The true detail the first email opened with.")
+    evidence = models.TextField(blank=True, help_text="Words from their site that prove the observation.")
+    call_booked_at = models.DateTimeField(null=True, blank=True)
     followups_sent = models.PositiveIntegerField(default=0)
     last_contacted_at = models.DateTimeField(null=True, blank=True)
     notes = models.TextField(blank=True)
@@ -374,6 +485,15 @@ class Lead(models.Model):
 
     def __str__(self):
         return self.name
+
+    @property
+    def tz_name(self):
+        return self.timezone or (self.market.timezone if self.market_id else "")
+
+    @property
+    def region(self):
+        from .regions import region_for
+        return region_for(self.market.name if self.market_id else "", self.tz_name)
 
     @property
     def calling_code(self):
@@ -536,3 +656,47 @@ class Activity(models.Model):
 
 def log(text, level=Activity.Level.INFO, lead=None):
     return Activity.objects.create(text=text, level=level, lead=lead)
+
+
+class ResponseTest(models.Model):
+    """One mystery-shopper enquiry I send by hand (Instagram or WhatsApp) to see how fast a business replies."""
+
+    class State(models.TextChoices):
+        LISTED = "listed", "On today's list"
+        SENT = "sent", "Sent, waiting"
+        FAST = "fast", "Fast responder"
+        SLOW = "slow", "Slow reply"
+        NO_REPLY = "no_reply", "No reply in 24 hours"
+        EXPIRED = "expired", "Not sent in time"
+        SKIPPED = "skipped", "Skipped"
+
+    # While a test is in one of these states the business is out of the normal first-email pool.
+    BLOCKING = ("listed", "sent", "slow", "no_reply")
+
+    lead = models.OneToOneField(Lead, on_delete=models.CASCADE, related_name="response_test")
+    list_date = models.DateField()
+    state = models.CharField(max_length=10, choices=State.choices, default=State.LISTED, db_index=True)
+    channel = models.CharField(max_length=20, help_text="instagram or whatsapp")
+    treatment = models.CharField(max_length=200, blank=True)
+    evidence = models.TextField(blank=True)
+    message = models.TextField(blank=True, help_text="The enquiry I send by hand.")
+
+    sent_at = models.DateTimeField(null=True, blank=True)
+    reply_at = models.DateTimeField(null=True, blank=True)
+    reply_time_typed = models.BooleanField(default=False)
+    gap_minutes = models.PositiveIntegerField(null=True, blank=True)
+    last_checked_at = models.DateTimeField(null=True, blank=True)
+    closing_message = models.TextField(blank=True)
+
+    followup_text = models.TextField(blank=True, help_text="Follow-up for me to send by hand (no email on file).")
+    followup_message = models.ForeignKey("Message", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    followup_sent_at = models.DateTimeField(null=True, blank=True, help_text="When I sent the by-hand follow-up.")
+    followup_replied = models.BooleanField(default=False)
+    followup_positive = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["list_date", "id"]
+
+    def __str__(self):
+        return f"{self.lead.name} ({self.state})"

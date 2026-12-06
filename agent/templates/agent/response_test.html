@@ -1,0 +1,109 @@
+{% extends "agent/base.html" %}
+{% block title %}Response test{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Response test</h1><div class="sub">You send one short enquiry <b>by hand</b> and log when they reply. NexReach never sends Instagram or WhatsApp messages; the buttons only open the chat and copy the text. It is now {{ now_lagos|date:"g:ia" }} in Lagos.</div></div>
+  <form method="post" action="{% url 'response_test_build' %}">{% csrf_token %}<button class="btn">Top up today's list</button></form>
+</div>
+<div class="row" style="margin:-6px 0 14px"><a class="btn sm" href="{% url 'call_list' %}">Direct messages</a><a class="btn sm primary" href="{% url 'response_test' %}">Response test</a></div>
+{% if not enabled %}<div class="flash info">The daily list is switched off in Settings (Response test).</div>{% endif %}
+<div id="toast" class="flash success" style="position:fixed;bottom:18px;right:18px;display:none;z-index:9;max-width:340px"></div>
+
+<h3 style="margin:8px 0">1. Send today (up to 20)</h3>
+{% for g in groups %}
+<div class="card" style="margin-bottom:10px;padding:10px 14px"><b>{{ g.market }}</b> · send {{ g.local }} their time = <b>{{ g.lagos }} Lagos time</b> <span class="muted small">({{ g.cards|length }})</span></div>
+<div class="grid" style="gap:12px;margin-bottom:18px">
+{% for c in g.cards %}
+  <div class="card" id="t{{ c.t.pk }}">
+    <div class="spread" style="align-items:flex-start">
+      <div><h3><a href="{% url 'lead_detail' c.lead.pk %}">{{ c.lead.name }}</a></h3>
+        <div class="muted small">{{ c.lead.category }} · {{ c.lead.city }} · via {{ c.channel }}{% if c.t.treatment %} · asks about: {{ c.t.treatment }}{% endif %}</div></div>
+      <div class="small">{% if c.lead.email %}<span class="pill interested">Has email</span>{% else %}<span class="pill">No email: follow-up by hand</span>{% endif %}</div>
+    </div>
+    {% if c.t.message %}
+    <form method="post" action="{% url 'response_test_action' c.t.pk %}">{% csrf_token %}
+      <textarea name="message" id="msg{{ c.t.pk }}" rows="2" style="margin-top:10px">{{ c.t.message }}</textarea>
+      <div class="row" style="margin-top:10px">
+        <a class="btn primary" href="{{ c.link }}" target="_blank" rel="noopener">Open {{ c.channel }}</a>
+        <button type="button" class="btn copy" data-from="msg{{ c.t.pk }}">Copy message</button>
+        <button class="btn" name="action" value="sent">Sent</button>
+        <button class="btn ghost" name="action" value="save_message">Save edit</button>
+        <button class="btn ghost" name="action" value="rewrite">Rewrite</button>
+        <button class="btn ghost" name="action" value="skip">Leave out</button>
+      </div>
+    </form>
+    {% else %}<div class="muted small" style="margin-top:10px">The message is being written; it appears after the next check-in.</div>{% endif %}
+  </div>
+{% endfor %}
+</div>
+{% empty %}<div class="card" style="margin-bottom:18px">Nothing to send right now. The list fills each day from businesses in the UAE and UK that link Instagram or WhatsApp on their own website and have never been contacted.</div>
+{% endfor %}
+
+<h3 style="margin:8px 0">2. Waiting for a reply</h3>
+<div class="grid" style="gap:12px;margin-bottom:18px">
+{% for c in waiting %}
+  <div class="card" id="t{{ c.t.pk }}">
+    <div class="spread"><div><h3>{{ c.lead.name }}</h3><div class="muted small">{{ c.channel }} · sent {{ c.sent_lagos|date:"D j M, g:ia" }} Lagos time · waiting {{ c.waited }}</div></div>
+      <a class="btn sm" href="{{ c.link }}" target="_blank" rel="noopener">Open {{ c.channel }}</a></div>
+    <form method="post" action="{% url 'response_test_action' c.t.pk %}" class="row" style="margin-top:10px">{% csrf_token %}
+      <button class="btn primary" name="action" value="replied">Replied (now)</button>
+      <input type="datetime-local" name="at" style="max-width:220px" title="Or type the reply time (Lagos time)">
+      <button class="btn" name="action" value="replied">Replied at this time</button>
+      <button class="btn ghost" name="action" value="no_reply_yet">No reply yet</button>
+      <button class="btn ghost" name="action" value="undo_sent">Undo sent</button>
+    </form>
+    <div class="help">After 24 hours with no reply it is recorded as "no reply in 24 hours" by itself.</div>
+  </div>
+{% empty %}<div class="card">No tests are waiting.</div>
+{% endfor %}
+</div>
+
+<h3 style="margin:8px 0">3. Results and follow-ups (last 14 days)</h3>
+<div class="grid" style="gap:12px">
+{% for c in results %}
+  <div class="card" id="t{{ c.t.pk }}">
+    <div class="spread" style="align-items:flex-start"><div><h3><a href="{% url 'lead_detail' c.lead.pk %}">{{ c.lead.name }}</a></h3>
+      <div class="muted small">{{ c.channel }} · sent {{ c.sent_lagos|date:"D j M, g:ia" }}{% if c.reply_lagos %} · replied {{ c.reply_lagos|date:"D j M, g:ia" }}{% if c.t.reply_time_typed %} (typed){% endif %}{% endif %}</div></div>
+      <div>{% if c.t.state == "fast" %}<span class="pill interested">Fast responder · {{ c.gap }}</span>
+        {% elif c.t.state == "slow" %}<span class="pill qualified">Slow · {{ c.gap }}</span>
+        {% else %}<span class="pill">No reply in 24 hours{% if c.gap %} (came after {{ c.gap }}){% endif %}</span>{% endif %}</div>
+    </div>
+    {% if c.t.state == "no_reply" and not c.t.reply_at %}
+    <form method="post" action="{% url 'response_test_action' c.t.pk %}" class="row" style="margin-top:8px">{% csrf_token %}
+      <input type="datetime-local" name="at" style="max-width:220px"><button class="btn sm" name="action" value="replied">They replied later</button></form>
+    {% endif %}
+    {% if c.t.closing_message %}
+      <div class="small muted" style="margin-top:10px">Closing message to send by hand, so their staff aren't left waiting:</div>
+      <textarea id="close{{ c.t.pk }}" rows="2" readonly>{{ c.t.closing_message }}</textarea>
+      <div class="row" style="margin-top:6px"><a class="btn sm" href="{{ c.link }}" target="_blank" rel="noopener">Open {{ c.channel }}</a><button type="button" class="btn sm copy" data-from="close{{ c.t.pk }}">Copy</button></div>
+    {% endif %}
+    {% if c.t.state == "fast" %}<div class="help">No pitch. Back in the normal pool.</div>
+    {% elif c.t.followup_message %}
+      <div class="small" style="margin-top:10px">Follow-up email: <b>{{ c.t.followup_message.get_status_display }}</b>{% if c.t.followup_message.status == "draft" %} · <a href="{% url 'outbox' %}">approve it in Approve emails</a>{% endif %}</div>
+    {% elif c.t.followup_text %}
+      <div class="small muted" style="margin-top:10px">Follow-up to send by hand (no email on file):</div>
+      <textarea id="fu{{ c.t.pk }}" rows="6" readonly>{{ c.t.followup_text }}</textarea>
+      <form method="post" action="{% url 'response_test_action' c.t.pk %}" class="row" style="margin-top:6px">{% csrf_token %}
+        <a class="btn sm" href="{{ c.link }}" target="_blank" rel="noopener">Open {{ c.channel }}</a>
+        <button type="button" class="btn sm copy" data-from="fu{{ c.t.pk }}">Copy</button>
+        {% if not c.t.followup_sent_at %}<button class="btn sm primary" name="action" value="followup_sent">Sent</button>
+        {% else %}<span class="pill interested">Sent {{ c.t.followup_sent_at|date:"j M" }}</span>
+          <button class="btn sm {% if c.t.followup_replied %}primary{% endif %}" name="action" value="followup_replied">Replied</button>
+          <button class="btn sm {% if c.t.followup_positive %}primary{% endif %}" name="action" value="followup_interested">Interested</button>
+          {% if not c.lead.call_booked_at %}<button class="btn sm" name="action" value="call_booked">Call booked</button>{% else %}<span class="pill interested">Call booked</span>{% endif %}{% endif %}
+      </form>
+    {% else %}<div class="help">The follow-up is being written; it appears after the next check-in.</div>{% endif %}
+  </div>
+{% empty %}<div class="card">No results yet.</div>
+{% endfor %}
+</div>
+<script>
+document.querySelectorAll(".copy").forEach(function (b) {
+  b.addEventListener("click", function () {
+    var el = document.getElementById(b.dataset.from), t = document.getElementById("toast");
+    function done() { t.textContent = "Copied. Paste it in the chat and send it yourself."; t.style.display = "block"; setTimeout(function () { t.style.display = "none"; }, 2500); }
+    if (navigator.clipboard) { navigator.clipboard.writeText(el.value).then(done, function () { el.select(); document.execCommand("copy"); done(); }); }
+    else { el.select(); document.execCommand("copy"); done(); }
+  });
+});
+</script>
+{% endblock %}

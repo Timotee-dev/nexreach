@@ -1,0 +1,28 @@
+{% extends "agent/base.html" %}
+{% block title %}Campaigns{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Campaigns</h1><div class="sub">One niche and one inbox each. Both only email businesses outside Nigeria.</div></div></div>
+{% for it in items %}
+<div class="card" style="margin-bottom:16px">
+  <div class="spread">
+    <div>
+      <h3>{{ it.c.key }} · {{ it.c.name }} {% if it.c.paused %}<span class="pill" style="background:var(--bad,#c0392b);color:#fff">Paused</span>{% elif it.c.active %}<span class="pill">Running</span>{% else %}<span class="pill">Off</span>{% endif %}</h3>
+      <div class="muted small">Sends from {% for a in it.c.inbox_list %}{{ a }}{% if not forloop.last %}, {% endif %}{% empty %}(no inbox set){% endfor %} as {{ it.c.sender_name }} · {{ it.c.send_hour_start }}:00–{{ it.c.send_hour_end }}:00 recipient time, weekdays · max {{ it.cap }} today ({{ it.c.daily_cap }} per inbox when warmed up)</div>
+    </div>
+    <div class="row">
+      <a class="btn sm" href="{% url 'campaign_edit' it.c.pk %}">Edit</a>
+      <form method="post" action="{% url 'campaign_toggle' it.c.pk %}">{% csrf_token %}<button class="btn sm">{% if it.c.paused %}Resume{% else %}Pause{% endif %}</button></form>
+    </div>
+  </div>
+  {% if it.c.paused_reason %}<div class="flash error" style="margin:10px 0">{{ it.c.paused_reason }}</div>{% endif %}
+  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-top:12px">
+    <div class="card stat"><div class="n">{{ it.sent_today }}<span class="muted" style="font-size:16px"> / {{ it.cap }}</span></div><div class="l">Sent today</div></div>
+    <div class="card stat"><div class="n">{{ it.pending }}</div><div class="l">Drafts to approve</div></div>
+    {% for pitch, n in it.stock.items %}<div class="card stat"><div class="n">{{ n }}<span class="muted" style="font-size:16px"> / {{ it.target }}</span></div><div class="l">Ready leads: {{ pitch }}</div></div>{% endfor %}
+    <div class="card stat"><div class="n">{{ it.bounced }}<span class="muted" style="font-size:16px"> / {{ it.emailed }}</span></div><div class="l">Bounced (pauses above 3%)</div></div>
+  </div>
+</div>
+{% empty %}
+<div class="card">No campaigns yet. Run <code>python manage.py setup_campaigns</code>.</div>
+{% endfor %}
+{% endblock %}

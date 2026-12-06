@@ -48,6 +48,11 @@ TAG_WORDS = {
     "tourism=guest_house": "guest house",
     "office=advertising_agency": "marketing agency",
     "office=web_design": "web design agency",
+    "niche=med spa": "med spa",
+    "niche=aesthetic clinic": "aesthetic clinic",
+    "niche=medical spa": "medical spa",
+    "niche=cosmetic clinic": "cosmetic clinic",
+    "niche=skin clinic": "skin clinic",
 }
 
 
@@ -117,6 +122,8 @@ def discover(city: str, tag: str, market: Market | None, limit: int = 50, run=No
     from ..models import Lead
 
     created = 0
+    if tag.startswith("name~"):
+        return 0  # name-pattern searches are for the map only
     for place in search(city, tag, limit):
         data = to_lead(place, city, tag)
         if not data or Lead.objects.filter(source_id=data["source_id"]).exists():

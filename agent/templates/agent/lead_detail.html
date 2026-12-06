@@ -9,6 +9,7 @@
   </div>
   <form method="post" action="{% url 'lead_action' lead.pk %}" class="row">{% csrf_token %}
     <button class="btn" name="action" value="research">Research again</button>
+    {% if lead.campaign and not lead.call_booked_at %}<button class="btn" name="action" value="call_booked">Call booked</button>{% endif %}
     {% if lead.email and not suppressed %}<button class="btn primary" name="action" value="draft">Draft an email</button>{% endif %}
   </form>
 </div>

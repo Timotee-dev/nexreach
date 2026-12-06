@@ -139,8 +139,18 @@ def _last_message_id(lead: Lead) -> str:
     return last.message_id if last else ""
 
 
-def draft_initial(lead: Lead, config: AgentConfig | None = None) -> Message:
+def draft_initial(lead: Lead, config: AgentConfig | None = None) -> Message | None:
     config = config or AgentConfig.get()
+    from ..models import ResponseTest
+    test = ResponseTest.objects.filter(lead=lead).first()
+    if test and test.state in (ResponseTest.State.SLOW, ResponseTest.State.NO_REPLY):
+        from . import response_test
+        return response_test.draft_followup(test, config)  # its first email IS the response-test follow-up
+    if test and test.state in ResponseTest.BLOCKING:
+        return None  # in a response test: the normal first email waits
+    if lead.campaign_id:
+        from . import campaigns
+        return campaigns.draft_first(lead, config)
     data = llm.ask_json(
         INITIAL_PROMPT.format(
             sender=config.sender_name,
@@ -170,8 +180,11 @@ def draft_initial(lead: Lead, config: AgentConfig | None = None) -> Message:
     return msg
 
 
-def draft_followup(lead: Lead, config: AgentConfig | None = None) -> Message:
+def draft_followup(lead: Lead, config: AgentConfig | None = None) -> Message | None:
     config = config or AgentConfig.get()
+    if lead.campaign_id:
+        from . import campaigns
+        return campaigns.draft_followup(lead, config)
     number = lead.followups_sent + 1
     final = number >= config.max_followups
     data = llm.ask_json(
@@ -204,11 +217,12 @@ def draft_followup(lead: Lead, config: AgentConfig | None = None) -> Message:
 
 def draft_reply(lead: Lead, classification: str, config: AgentConfig | None = None) -> Message:
     config = config or AgentConfig.get()
+    c = lead.campaign if lead.campaign_id else None
     data = llm.ask_json(
         REPLY_PROMPT.format(
-            sender=config.sender_name,
-            company=config.company_name,
-            offer=offer_for(lead, config),
+            sender=c.sender_name if c else config.sender_name,
+            company=c.company_name if c else config.company_name,
+            offer=c.offer_for(lead.pitch) if c else offer_for(lead, config),
             name=lead.name,
             category=lead.category or "business",
             city=lead.city or "",
@@ -224,7 +238,7 @@ def draft_reply(lead: Lead, classification: str, config: AgentConfig | None = No
         kind=Message.Kind.REPLY,
         status=Message.Status.DRAFT,
         subject=_thread_subject(lead),
-        body=str(data.get("body", "")).strip() + f"\n\n{config.signature.strip()}",
+        body=str(data.get("body", "")).strip() + f"\n\n{(c.signature if c else config.signature).strip()}",
         in_reply_to=_last_message_id(lead),
     )
     log(f"{lead.name} replied — drafted an answer for you to approve.", "success", lead=lead)

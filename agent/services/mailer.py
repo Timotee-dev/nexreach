@@ -58,14 +58,52 @@ def sent_today_by(address: str) -> int:
     return qs.filter(sender__iexact=address).count()
 
 
-def limit_for(address: str, config: AgentConfig) -> int:
+def limit_for(address: str, config: AgentConfig, ceiling: int | None = None) -> int:
     """Main inbox: your daily limit. Extra inboxes warm up: 10 on day one, +3 a day, up to the limit."""
+    ceiling = config.daily_send_limit if ceiling is None else ceiling
     if address.lower() == settings.GMAIL_ADDRESS.lower():
-        return config.daily_send_limit
+        return ceiling
     first = (Message.objects.filter(direction=Message.Direction.OUT, status=Message.Status.SENT, sender__iexact=address)
              .order_by("sent_at").values_list("sent_at", flat=True).first())
     days = (timezone.localdate() - timezone.localtime(first).date()).days if first else 0
-    return min(config.daily_send_limit, settings.WARMUP_START + settings.WARMUP_STEP * days)
+    return min(ceiling, settings.WARMUP_START + settings.WARMUP_STEP * days)
+
+
+def blocked_bounces(address: str, hours: int | None = None) -> list:
+    """Suppression rows for Gmail-style 'blocked' bounces of emails that went out from this inbox."""
+    from ..models import Suppression
+    hours = hours or settings.BLOCK_REST_HOURS
+    since = timezone.now() - timedelta(hours=hours)
+    found = []
+    for sup in Suppression.objects.filter(reason__startswith="bounced (blocked)", created_at__gte=since):
+        lead = Lead.objects.filter(email__iexact=sup.email).first()
+        if lead and thread_sender(lead).lower() == address.lower():
+            found.append(sup)
+    return found
+
+
+def inbox_resting(address: str) -> bool:
+    """An inbox that Gmail keeps blocking rests for a few days; the other inboxes carry on."""
+    return len(blocked_bounces(address)) >= settings.BLOCK_REST_AFTER
+
+
+def campaign_limit(address: str, config: AgentConfig, campaign) -> int:
+    """Cold emails allowed today from this inbox for a campaign: gentle warm-up (the main inbox too),
+    a safe ceiling, a restart after any block, and none at all while the inbox is resting."""
+    if inbox_resting(address):
+        return 0
+    ceiling = min(campaign.daily_cap, settings.INBOX_SAFE_CAP)
+    first = (Message.objects.filter(direction=Message.Direction.OUT, status=Message.Status.SENT, sender__iexact=address)
+             .order_by("sent_at").values_list("sent_at", flat=True).first())
+    if first is None and address.lower() == settings.GMAIL_ADDRESS.lower():
+        first = (Message.objects.filter(direction=Message.Direction.OUT, status=Message.Status.SENT, sender="")
+                 .order_by("sent_at").values_list("sent_at", flat=True).first())
+    base = timezone.localtime(first).date() if first else timezone.localdate()
+    blocks = blocked_bounces(address, hours=24 * 14)
+    if blocks:
+        base = max(base, max(timezone.localtime(b.created_at).date() for b in blocks))
+    days = (timezone.localdate() - base).days
+    return max(0, min(ceiling, settings.CAMPAIGN_WARMUP_START + settings.CAMPAIGN_WARMUP_STEP * days))
 
 
 def capacity(config: AgentConfig) -> int:
@@ -97,7 +135,8 @@ def build(message: Message, config: AgentConfig, address: str = "") -> EmailMess
     address = address or settings.GMAIL_ADDRESS
     domain = address.split("@")[-1] or "localhost"
     em = EmailMessage()
-    em["From"] = formataddr((f"{config.sender_name} from {config.company_name}", address))
+    c = message.lead.campaign if message.lead.campaign_id else None
+    em["From"] = formataddr((f"{c.sender_name} from {c.company_name}" if c else f"{config.sender_name} from {config.company_name}", address))
     em["To"] = message.lead.email
     em["Subject"] = message.subject
     em["Message-ID"] = make_msgid(domain=domain)
@@ -143,6 +182,9 @@ def send_message(message: Message, config: AgentConfig | None = None, smtp=None,
     message.save(update_fields=["status", "message_id", "sent_at", "error", "sender"])
 
     lead.last_contacted_at = now
+    if lead.campaign_id and not lead.campaign.started_at:
+        lead.campaign.started_at = now
+        lead.campaign.save(update_fields=["started_at"])
     if message.kind == Message.Kind.FOLLOWUP:
         lead.followups_sent += 1
     if message.kind in (Message.Kind.INITIAL, Message.Kind.FOLLOWUP) and lead.status in {
@@ -155,6 +197,11 @@ def send_message(message: Message, config: AgentConfig | None = None, smtp=None,
     return True
 
 
+def campaign_mode() -> bool:
+    from ..models import Campaign
+    return Campaign.objects.filter(active=True).exists()
+
+
 def cold_hold_reason(message: Message, config: AgentConfig) -> str:
     """Why a cold email can't go out right now ('' if it can). Replies are never held."""
     if message.kind == Message.Kind.REPLY:
@@ -162,9 +209,93 @@ def cold_hold_reason(message: Message, config: AgentConfig) -> str:
     lead = message.lead
     if lead.market_id and lead.market.requires_postal_address and not config.postal_address.strip():
         return "postal_address"
+    from . import response_test
+    if response_test.blocks(message):
+        return "in_response_test"
+    campaign = lead.campaign if lead.campaign_id else None
+    if campaign:
+        if not campaign.is_live():
+            return "paused"
+        return "" if campaign.within_window(config.lead_local_now(lead)) else "outside_hours"
+    if campaign_mode() and not config.legacy_sending:
+        return "legacy_paused"
     if not config.within_send_window(config.lead_local_now(lead)):
         return "outside_hours"
     return ""
+
+
+def campaign_inboxes(campaign, connections=None) -> list[str]:
+    """The campaign's inboxes (as spelled in .env), limited to ones we're logged in to when given."""
+    known = {a.lower(): a for a, _ in accounts()}
+    names = [known[x.lower()] for x in (campaign.inbox_list or [settings.GMAIL_ADDRESS]) if x.lower() in known]
+    if connections is not None:
+        names = [n for n in names if n in connections]
+    return names
+
+
+def campaign_cap(campaign, config: AgentConfig) -> int:
+    """Today's limit for a campaign: each inbox's own cap (follow-ups included), reduced while it warms up."""
+    inboxes = campaign_inboxes(campaign) or [campaign.inbox or settings.GMAIL_ADDRESS]
+    return sum(campaign_limit(a, config, campaign) for a in inboxes)
+
+
+def campaign_sent_today(campaign) -> int:
+    return _sent_today_q(sender__in=campaign_inboxes(campaign)).count() if campaign_inboxes(campaign) else 0
+
+
+def _sent_today_q(**filters):
+    return Message.objects.filter(direction=Message.Direction.OUT, status=Message.Status.SENT,
+                                  sent_at__gte=_day_start(), **filters)
+
+
+def plan_campaign(campaign, ready, connections, config: AgentConfig) -> list[tuple]:
+    """Pick which of a campaign's due emails go out now and from which inbox: [(message, inbox)].
+    Follow-ups first and from the inbox that wrote first; new emails go to the inbox with most room.
+    Each pitch gets at most half of the day's new first emails; each region gets its share, and a settled
+    earlier region's leftovers move down."""
+    inboxes = campaign_inboxes(campaign, connections)
+    if not inboxes:
+        return []
+    cap_each = {a: campaign_limit(a, config, campaign) for a in inboxes}
+    room = {a: cap_each[a] - _sent_today_q(sender__iexact=a).count() for a in inboxes}
+    if all(r <= 0 for r in room.values()):
+        return []
+    total_cap = sum(cap_each.values())
+    raw = campaign.shares
+    scale = total_cap / (sum(raw) or 1)
+    shares = [r * scale for r in raw]
+    sent_region = [0, 0, 0]
+    for m in _sent_today_q(sender__in=inboxes, lead__campaign=campaign).select_related("lead", "lead__market"):
+        sent_region[m.lead.region - 1] += 1
+    pending_region = [0, 0, 0]
+    for m in ready:
+        pending_region[m.lead.region - 1] += 1
+    half = (total_cap + 1) // 2
+    sent_pitch = {p: _sent_today_q(sender__in=inboxes, kind=Message.Kind.INITIAL, lead__campaign=campaign,
+                                   lead__pitch=p).count() for p in campaign.pitches}
+    per_tick = {a: 0 for a in inboxes}
+    ordered = sorted(ready, key=lambda m: (m.kind == Message.Kind.INITIAL, m.created_at))
+    chosen = []
+    for m in ordered:
+        r = m.lead.region - 1
+        allowed = shares[r] + sum(max(0, shares[q] - sent_region[q]) for q in range(r) if pending_region[q] == 0)
+        if sent_region[r] >= int(allowed + 0.5):
+            continue
+        if m.kind == Message.Kind.INITIAL and campaign.pitch_split and sent_pitch.get(m.lead.pitch, 0) >= half:
+            continue
+        owner = thread_sender(m.lead)
+        owner = next((a for a in inboxes if a.lower() == owner.lower()), "") if owner else ""
+        choices = [owner] if owner else sorted(inboxes, key=lambda a: -(room[a] - per_tick[a]))
+        target = next((a for a in choices if room[a] - per_tick[a] > 0 and per_tick[a] < config.sends_per_tick), None)
+        if target is None:
+            continue
+        chosen.append((m, target))
+        per_tick[target] += 1
+        sent_region[r] += 1
+        pending_region[r] -= 1
+        if m.kind == Message.Kind.INITIAL:
+            sent_pitch[m.lead.pitch] = sent_pitch.get(m.lead.pitch, 0) + 1
+    return chosen
 
 
 def send_approved(config: AgentConfig | None = None) -> int:
@@ -216,7 +347,26 @@ def send_approved(config: AgentConfig | None = None) -> int:
         room = {a: max(0, limit_for(a, config) - sent_today_by(a)) for a in connections}
         plan = {a: [] for a in connections}
         per_tick = {a: 0 for a in connections}
+        by_campaign = {}
+        legacy_ready = []
         for message in ready:
+            if message.kind != Message.Kind.REPLY and message.lead.campaign_id:
+                by_campaign.setdefault(message.lead.campaign_id, []).append(message)
+            else:
+                legacy_ready.append(message)
+        for group in by_campaign.values():
+            campaign = group[0].lead.campaign
+            for resting in campaign_inboxes(campaign, connections):
+                if inbox_resting(resting):
+                    _log_once(f"{resting} is resting for {settings.BLOCK_REST_HOURS // 24} days because Gmail kept blocking its "
+                              f"mail. Other inboxes carry on; it restarts at a few emails a day. Run bounce_report to see the codes.",
+                              minutes=720, level="error")
+            picked = plan_campaign(campaign, group, connections, config)
+            if not campaign_inboxes(campaign, connections):
+                _log_once(f"Campaign {campaign.key} sends from {', '.join(campaign.inbox_list) or 'no inbox'}, but none of those inboxes is working right now.", level="error")
+            for message, inbox in picked:
+                plan[inbox].append(message)
+        for message in legacy_ready:
             is_cold = message.kind != Message.Kind.REPLY
             owner = thread_sender(message.lead)
             if owner not in plan:

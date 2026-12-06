@@ -1,3 +1,5 @@
+import datetime
+
 from django.contrib import messages as flash
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
@@ -8,9 +10,9 @@ from django.utils import timezone
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
-from .forms import ConfigForm, LeadContactForm, LeadForm
-from .models import Activity, AgentConfig, Lead, Market, Message, Suppression, is_agency, log
-from .services import gigs as gig_service, research, writer
+from .forms import CampaignForm, ConfigForm, LeadContactForm, LeadForm
+from .models import Activity, AgentConfig, Campaign, Lead, ResponseTest, Market, Message, Suppression, is_agency, log
+from .services import response_test as rt, campaigns as campaigns_service, gigs as gig_service, reports as reports_service, research, writer
 from .services.llm import LLMError, LLMLimit
 from .services import mailer
 from .services.mailer import sent_today
@@ -20,6 +22,7 @@ def _nav_counts():
     return {
         "pending_count": Message.objects.filter(status=Message.Status.DRAFT).count(),
         "gig_count": Lead.objects.filter(kind="gig", status=Lead.Status.QUALIFIED, whatsapp_sent_at__isnull=True).count(),
+        "reply_count": Message.objects.filter(kind=Message.Kind.REPLY, status=Message.Status.DRAFT).values("lead").distinct().count(),
     }
 
 
@@ -51,6 +54,8 @@ def dashboard(request):
         "claude_paused_until": config.claude_paused_until
         if config.claude_paused_until and config.claude_paused_until > timezone.now() else None,
         "activity": Activity.objects.select_related("lead")[:12],
+        "paused_campaigns": Campaign.objects.filter(paused=True),
+        "interested_waiting": Lead.objects.filter(status=Lead.Status.INTERESTED).count(),
         **_nav_counts(),
     }
     return render(request, "agent/dashboard.html", context)
@@ -117,9 +122,11 @@ def message_action(request, pk):
 @login_required
 @require_POST
 def approve_all(request):
-    count = Message.objects.filter(status=Message.Status.DRAFT).update(status=Message.Status.APPROVED)
+    drafts = Message.objects.filter(status=Message.Status.DRAFT)
+    flagged = drafts.filter(error__startswith="Check:").count()
+    count = drafts.exclude(error__startswith="Check:").update(status=Message.Status.APPROVED)
     log(f"You approved {count} drafts at once.", "success")
-    flash.success(request, f"Approved {count} emails.")
+    flash.success(request, f"Approved {count} emails." + (f" {flagged} flagged draft{'s' if flagged != 1 else ''} left for you to check." if flagged else ""))
     return redirect("outbox")
 
 
@@ -217,6 +224,10 @@ def lead_action(request, pk):
                 lead.status = new
                 lead.save(update_fields=["status", "updated_at"])
                 flash.success(request, f"Status set to {lead.get_status_display()}.")
+        elif action == "call_booked":
+            lead.call_booked_at = timezone.now()
+            lead.save(update_fields=["call_booked_at", "updated_at"])
+            flash.success(request, f"Marked a call booked with {lead.name}.")
         elif action == "suppress":
             if lead.email:
                 Suppression.objects.get_or_create(email=lead.email.lower(), defaults={"reason": "manual"})
@@ -279,6 +290,8 @@ def lead_action(request, pk):
         flash.error(request, str(exc))
     if request.POST.get("next", "").startswith("/emails/"):
         return redirect(request.POST["next"])
+    if request.POST.get("next") == "replies":
+        return redirect("replies")
     if request.POST.get("next") == "call_list":
         return redirect(f"{reverse('call_list')}#lead-{lead.pk}")
     if request.POST.get("next") == "gigs":
@@ -288,7 +301,8 @@ def lead_action(request, pk):
 
 @login_required
 def call_list(request):
-    leads_qs = list(Lead.objects.filter(status=Lead.Status.NO_EMAIL).select_related("market"))
+    leads_qs = list(Lead.objects.filter(status=Lead.Status.NO_EMAIL)
+                    .exclude(response_test__state__in=ResponseTest.BLOCKING).select_related("market"))
     # Unsent first, then the easiest to reach (confirmed WhatsApp, social DMs, mobile...), then best fit.
     leads_qs.sort(key=lambda l: (l.whatsapp_sent_at is not None, l.reach_rank, -(l.fit_score or 0)))
     counts = {
@@ -297,7 +311,9 @@ def call_list(request):
         "landline": sum(1 for l in leads_qs if l.phone_kind == "landline" and not l.socials),
         "sent": sum(1 for l in leads_qs if l.whatsapp_sent_at),
     }
-    return render(request, "agent/call_list.html", {"leads": leads_qs, "counts": counts, **_nav_counts()})
+    return render(request, "agent/call_list.html", {"leads": leads_qs, "counts": counts,
+                                                    "test_waiting": ResponseTest.objects.filter(state__in=["listed", "sent"]).count(),
+                                                    **_nav_counts()})
 
 
 @login_required
@@ -322,6 +338,8 @@ def settings_view(request):
                                   "home_timezone"]),
         ("Limits", ["daily_send_limit", "sends_per_tick", "research_per_tick", "drafts_per_tick",
                     "min_fit_score", "followup_days", "max_followups", "min_new_leads"]),
+        ("Old general campaign", ["legacy_sending"]),
+        ("Response test", ["response_test_enabled"]),
     ]
     sections = [(title, [form[name] for name in names if name in form.fields]) for title, names in groups]
     return render(request, "agent/settings.html", {"form": form, "sections": sections, **_nav_counts()})
@@ -453,3 +471,206 @@ def emails_found(request):
         "page": page, "day": day, "stage": stage, "stage_counts": stage_counts,
         "total": sum(n for _, _, n in stage_counts), **_nav_counts(),
     })
+
+
+@login_required
+def campaigns_view(request):
+    items = []
+    for c in Campaign.objects.all():
+        bounced, emailed = campaigns_service.bounce_rate(c)
+        items.append({"c": c, "stock": campaigns_service.stock(c), "target": campaigns_service.target_per_pitch(c),
+                      "bounced": bounced, "emailed": emailed,
+                      "sent_today": mailer.campaign_sent_today(c),
+                      "cap": mailer.campaign_cap(c, AgentConfig.get()),
+                      "pending": Message.objects.filter(lead__campaign=c, status=Message.Status.DRAFT).count()})
+    return render(request, "agent/campaigns.html", {"items": items, **_nav_counts()})
+
+
+@login_required
+def campaign_edit(request, pk):
+    campaign = get_object_or_404(Campaign, pk=pk)
+    form = CampaignForm(request.POST or None, instance=campaign)
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        flash.success(request, f"Campaign {campaign.key} saved.")
+        return redirect("campaigns")
+    return render(request, "agent/campaign_edit.html", {"form": form, "campaign": campaign, **_nav_counts()})
+
+
+@login_required
+@require_POST
+def campaign_toggle(request, pk):
+    campaign = get_object_or_404(Campaign, pk=pk)
+    if campaign.paused:
+        campaign.paused, campaign.paused_reason = False, ""
+        campaign.health_from = timezone.now()  # the 3% check starts afresh from the emails sent after this
+        campaign.save(update_fields=["health_from"])
+        flash.success(request, f"Campaign {campaign.key} resumed. The bounce check now counts only new emails.")
+    else:
+        campaign.paused, campaign.paused_reason = True, "Paused by you."
+        flash.info(request, f"Campaign {campaign.key} paused.")
+    campaign.save(update_fields=["paused", "paused_reason"])
+    return redirect("campaigns")
+
+
+@login_required
+def reports_view(request):
+    days = 7 if request.GET.get("range") != "all" else None
+    since = timezone.now() - datetime.timedelta(days=days) if days else None
+    rows = [reports_service.build(c, since) for c in Campaign.objects.all()]
+    return render(request, "agent/reports.html", {"reports": rows, "days": days, "rt": reports_service.response_test(since), **_nav_counts()})
+
+
+def _test_card(test, now):
+    lead = test.lead
+    waited = rt.gap_minutes(test.sent_at, now) if test.sent_at and not test.reply_at else None
+    return {
+        "t": test, "lead": lead, "link": rt.link_for(test), "channel": rt.LABELS.get(test.channel, test.channel),
+        "waited": rt.format_gap(waited) if waited is not None else "",
+        "gap": rt.format_gap(test.gap_minutes) if test.gap_minutes is not None else "",
+        "sent_lagos": test.sent_at.astimezone(rt.LAGOS) if test.sent_at else None,
+        "reply_lagos": test.reply_at.astimezone(rt.LAGOS) if test.reply_at else None,
+        "followup_link": rt.link_for(test, test.followup_text) if test.followup_text else "",
+    }
+
+
+@login_required
+def response_test_view(request):
+    now = timezone.now()
+    S = ResponseTest.State
+    tests = ResponseTest.objects.select_related("lead", "lead__market", "lead__campaign", "followup_message")
+    order = {name: i for i, name in enumerate(rt.TEST_MARKETS)}
+    groups = {}
+    for test in tests.filter(state=S.LISTED):
+        market = test.lead.market
+        key = market.name if market else "Other"
+        if key not in groups:
+            local, lagos = rt.evening_in_lagos(test.lead.tz_name or (market.timezone if market else ""))
+            groups[key] = {"market": key, "local": local, "lagos": lagos, "cards": []}
+        groups[key]["cards"].append(_test_card(test, now))
+    for g in groups.values():
+        g["cards"].sort(key=lambda c: (not c["lead"].email, c["t"].id))
+    recent = now - datetime.timedelta(days=14)
+    return render(request, "agent/response_test.html", {
+        "groups": sorted(groups.values(), key=lambda g: order.get(g["market"], 9)),
+        "waiting": [_test_card(t, now) for t in tests.filter(state=S.SENT).order_by("sent_at")],
+        "results": [_test_card(t, now) for t in tests.filter(state__in=[S.FAST, S.SLOW, S.NO_REPLY], sent_at__gte=recent).order_by("-sent_at")],
+        "enabled": AgentConfig.get().response_test_enabled,
+        "now_lagos": now.astimezone(rt.LAGOS),
+        **_nav_counts(),
+    })
+
+
+@login_required
+@require_POST
+def response_test_action(request, pk):
+    test = get_object_or_404(ResponseTest.objects.select_related("lead", "lead__campaign"), pk=pk)
+    action = request.POST.get("action")
+    try:
+        typed = rt.parse_typed(request.POST.get("at", ""))
+        if action == "sent":
+            rt.mark_sent(test, typed)
+            flash.success(request, f"Recorded: sent to {test.lead.name}.")
+        elif action == "undo_sent":
+            rt.undo_sent(test)
+        elif action == "replied":
+            rt.mark_replied(test, typed, typed=bool(typed))
+            flash.success(request, f"{test.lead.name} replied after {rt.format_gap(test.gap_minutes)}.")
+        elif action == "no_reply_yet":
+            test.last_checked_at = timezone.now()
+            test.save(update_fields=["last_checked_at"])
+            rt.expire_no_replies()
+            flash.info(request, f"Noted: no reply yet from {test.lead.name}.")
+        elif action == "save_message":
+            test.message = request.POST.get("message", "").strip()[:500]
+            problems = rt.check_enquiry(test.message)
+            if problems:
+                flash.error(request, "Not saved: " + "; ".join(problems) + ".")
+            else:
+                test.save(update_fields=["message"])
+                flash.success(request, "Message saved.")
+        elif action == "rewrite":
+            rt.write_enquiry(test)
+        elif action == "skip" and test.state == ResponseTest.State.LISTED:
+            test.state = ResponseTest.State.SKIPPED
+            test.save(update_fields=["state"])
+            flash.info(request, f"{test.lead.name} left out of the test; back in the normal pool.")
+        elif action == "followup_sent":
+            test.followup_sent_at = timezone.now()
+            test.save(update_fields=["followup_sent_at"])
+            lead = test.lead
+            lead.last_contacted_at, lead.whatsapp_sent_at, lead.dm_channel = test.followup_sent_at, test.followup_sent_at, test.channel
+            lead.save(update_fields=["last_contacted_at", "whatsapp_sent_at", "dm_channel", "updated_at"])
+            log(f"You sent the response-test follow-up to {lead.name} by hand.", "success", lead=lead)
+        elif action in ("followup_replied", "followup_interested"):
+            test.followup_replied = True
+            test.followup_positive = test.followup_positive or action == "followup_interested"
+            test.save(update_fields=["followup_replied", "followup_positive"])
+        elif action == "call_booked":
+            test.lead.call_booked_at = timezone.now()
+            test.lead.save(update_fields=["call_booked_at", "updated_at"])
+            flash.success(request, f"Marked a call booked with {test.lead.name}.")
+    except ValueError as exc:
+        flash.error(request, str(exc))
+    except LLMError as exc:
+        flash.error(request, str(exc))
+    return redirect(f"{reverse('response_test')}#t{test.pk}")
+
+
+@login_required
+@require_POST
+def response_test_build(request):
+    added = rt.build_today()
+    flash.success(request, f"Added {added} to today's list." if added else "Nothing new to add right now (the list is full, or no untested business with an Instagram or WhatsApp link on its site is ready).")
+    return redirect("response_test")
+
+
+REPLY_TABS = [("all", "All"), ("interested", "Interested"), ("question", "Question"), ("not_now", "Not now"),
+              ("not_interested", "Not interested"), ("unsubscribe", "Opt-out"), ("out_of_office", "Auto-reply"), ("other", "Other")]
+REPLY_STATUS = {"interested": Lead.Status.INTERESTED, "question": Lead.Status.REPLIED, "not_now": Lead.Status.REPLIED,
+                "other": Lead.Status.REPLIED, "not_interested": Lead.Status.NOT_INTERESTED, "unsubscribe": Lead.Status.UNSUBSCRIBED}
+
+
+@login_required
+def replies_view(request):
+    """Every reply that came in, newest first, with how it was classified and the answer waiting for approval."""
+    tab = request.GET.get("tab", "all")
+    inbound = Message.objects.filter(direction=Message.Direction.IN).select_related("lead", "lead__campaign", "lead__market")
+    counts = dict(inbound.values_list("classification").annotate(n=Count("id")))
+    tabs = [(key, label, sum(counts.values()) if key == "all" else counts.get(key, 0)) for key, label in REPLY_TABS]
+    if tab != "all":
+        inbound = inbound.filter(classification=tab)
+    page = Paginator(inbound.order_by("-received_at", "-created_at"), 30).get_page(request.GET.get("page"))
+    cards = []
+    for m in page:
+        ours = (m.lead.messages.filter(direction=Message.Direction.OUT, status=Message.Status.SENT, created_at__lt=m.created_at)
+                .order_by("-sent_at").first())
+        answer = (m.lead.messages.filter(kind=Message.Kind.REPLY, created_at__gte=m.created_at)
+                  .exclude(status=Message.Status.REJECTED).order_by("created_at").first())
+        cards.append({"m": m, "lead": m.lead, "ours": ours, "answer": answer,
+                      "label": dict(REPLY_TABS).get(m.classification, m.classification or "Other")})
+    return render(request, "agent/replies.html", {"cards": cards, "page": page, "tabs": tabs, "tab": tab,
+                                                  "choices": REPLY_TABS[1:], **_nav_counts()})
+
+
+@login_required
+@require_POST
+def reply_reclassify(request, pk):
+    """Correct Claude's label. Opt-outs are honoured for good; nothing is ever sent from here."""
+    m = get_object_or_404(Message.objects.select_related("lead"), pk=pk, direction=Message.Direction.IN)
+    category = request.POST.get("category", "")
+    if category in dict(REPLY_TABS[1:]):
+        m.classification = category
+        m.save(update_fields=["classification"])
+        lead = m.lead
+        if category in REPLY_STATUS:
+            lead.status = REPLY_STATUS[category]
+            lead.save(update_fields=["status", "updated_at"])
+        if category == "unsubscribe":
+            if lead.email:
+                Suppression.objects.get_or_create(email=lead.email.lower(), defaults={"reason": "asked to stop"})
+            lead.messages.filter(status__in=[Message.Status.DRAFT, Message.Status.APPROVED]).update(
+                status=Message.Status.REJECTED, error="Cancelled: they opted out.")
+        log(f"You marked {lead.name}'s reply as {dict(REPLY_TABS)[category].lower()}.", lead=lead)
+        flash.success(request, f"Marked as {dict(REPLY_TABS)[category].lower()}.")
+    return redirect(f"{reverse('replies')}?tab={request.POST.get('tab', 'all')}#r{m.pk}")

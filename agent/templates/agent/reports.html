@@ -1,0 +1,35 @@
+{% extends "agent/base.html" %}
+{% block title %}Reports{% endblock %}
+{% block content %}
+<div class="head">
+  <div><h1>Reports</h1><div class="sub">{% if days %}Last {{ days }} days{% else %}All time{% endif %} · also emailed every Sunday</div></div>
+  <div class="row"><a class="btn sm" href="?">Last 7 days</a><a class="btn sm" href="?range=all">All time</a></div>
+</div>
+{% for r in reports %}
+<div class="card" style="margin-bottom:16px">
+  <h3>Campaign {{ r.campaign.key }} · {{ r.campaign.name }}</h3>
+  {% if r.paused %}<div class="flash error" style="margin:8px 0">Paused: {{ r.paused }}</div>{% endif %}
+  <table style="width:100%;margin-top:10px">
+    <tr class="muted small"><th align="left"></th><th align="right">First emails</th><th align="right">Follow-ups</th><th align="right">Replies</th><th align="right">Positive</th><th align="right">Calls booked</th></tr>
+    <tr><td><b>All</b></td><td align="right">{{ r.total.first }}</td><td align="right">{{ r.total.followups }}</td><td align="right">{{ r.total.replies }}</td><td align="right">{{ r.total.positive }}</td><td align="right">{{ r.total.calls }}</td></tr>
+    {% for k, s in r.pitches.items %}<tr><td>Pitch: {{ k }}</td><td align="right">{{ s.first }}</td><td align="right">{{ s.followups }}</td><td align="right">{{ s.replies }}</td><td align="right">{{ s.positive }}</td><td align="right">{{ s.calls }}</td></tr>{% endfor %}
+    {% for k, s in r.countries.items %}<tr><td>Country: {{ k }}</td><td align="right">{{ s.first }}</td><td align="right">{{ s.followups }}</td><td align="right">{{ s.replies }}</td><td align="right">{{ s.positive }}</td><td align="right">{{ s.calls }}</td></tr>{% endfor %}
+  </table>
+  <div class="small" style="margin-top:12px">
+    {% for s, n, rep in r.best %}<div>Best subject: <b>{{ s }}</b> <span class="muted">({{ rep }} of {{ n }} replied)</span></div>{% endfor %}
+    {% for s, n, rep in r.worst %}<div>Worst subject: <b>{{ s }}</b> <span class="muted">({{ rep }} of {{ n }} replied)</span></div>{% endfor %}
+  </div>
+  <div class="flash {% if r.verdict.ready %}success{% else %}info{% endif %}" style="margin-top:12px"><b>Verdict:</b> {{ r.verdict.text }}</div>
+</div>
+{% empty %}<div class="card">No campaigns yet.</div>{% endfor %}
+<div class="card">
+  <h3>Response test</h3>
+  <table style="width:100%;margin-top:10px">
+    <tr class="muted small"><th align="right">Tests sent</th><th align="right">Average response gap</th><th align="right">No reply in 24 hours</th><th align="right">Follow-ups sent</th><th align="right">Replies</th><th align="right">Positive</th><th align="right">Calls booked</th></tr>
+    <tr><td align="right">{{ rt.tests }}</td><td align="right">{{ rt.avg_gap_text }}</td><td align="right">{% if rt.no_reply_share is not None %}{{ rt.no_reply_share }}%{% else %}n/a{% endif %}</td><td align="right">{{ rt.followups }}</td><td align="right">{{ rt.replies }}</td><td align="right">{{ rt.positive }}</td><td align="right">{{ rt.calls }}</td></tr>
+  </table>
+  <div class="small" style="margin-top:12px">
+  {% for row in rt.compare %}<div>Campaign {{ row.campaign.key }} positive reply rate: response test <b>{% if row.test_rate is not None %}{{ row.test_rate }}%{% else %}n/a{% endif %}</b> <span class="muted">({{ row.test_positive }} of {{ row.test_followups }})</span> vs normal cold email <b>{% if row.cold_rate is not None %}{{ row.cold_rate }}%{% else %}n/a{% endif %}</b> <span class="muted">({{ row.cold_positive }} of {{ row.cold_first }})</span></div>{% endfor %}
+  </div>
+</div>
+{% endblock %}

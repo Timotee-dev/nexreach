@@ -9,6 +9,7 @@ from email.utils import parseaddr, parsedate_to_datetime
 
 from bs4 import BeautifulSoup
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 
 from ..models import Lead, Message, Suppression, log
@@ -29,6 +30,7 @@ Their reply:
 Categories:
 - "interested": wants to talk, asks for price/proposal/call, or says yes
 - "question": asks something but isn't clearly interested yet
+- "not_now": interested in principle but wants us to come back later ("not right now", "maybe next quarter")
 - "not_interested": declines
 - "unsubscribe": asks not to be contacted again (e.g. "no thanks", "remove me", "stop")
 - "out_of_office": auto-reply / away message
@@ -83,14 +85,39 @@ def match_lead(sender: str, in_reply_to: str, references: str):
     return Lead.objects.filter(email__iexact=sender).first() if sender else None
 
 
+BOUNCE_KINDS = [
+    # Gmail itself refused to send (it happens for yahoo/gmail/business recipients alike): our inbox's reputation
+    ("blocked", r"message rejected\.?\s*for more information, go to https://support\.google\.com"),
+    ("refused", r"message blocked\s*\*\*\s*your message to \S+ has been blocked"),   # their own mail policy turned us away: neither bad data nor our reputation
+    ("address", r"address not found|couldn't be found|could not be found|doesn't exist|does not exist|5\.1\.[0-9]|user unknown|"
+                r"no such user|unknown user|nxdomain|domain not found|recipient (address )?rejected|invalid (recipient|address)"),
+    ("full", r"mailbox (is )?full|over quota|quota exceeded|5\.2\.2"),
+    ("blocked", r"suspicious|blocked|spam|5\.7\.[0-9]|policy|reputation|denied|rejected|blacklist|not authorized"),
+]
+
+
+def bounce_kind(text: str) -> tuple[str, str]:
+    """('address' | 'full' | 'blocked' | 'other', short reason): wrong addresses are a data problem,
+    blocks are a reputation problem, and they need different fixes."""
+    low = (text or "").lower()
+    kind = next((k for k, pattern in BOUNCE_KINDS if re.search(pattern, low)), "other")
+    match = re.search(r"the response was:\s*(.{0,200})", text or "", re.I | re.S)
+    body = " ".join((match.group(1) if match else (text or "")).split())
+    code = re.search(r"\b[45]\d\d[ -]\d\.\d\.\d+\b|\b[45]\.\d\.\d+\b", text or "")
+    link = re.search(r"[?&]p=(\w+)", text or "")
+    tag = ", ".join(x for x in (code.group(0) if code else "", f"p={link.group(1)}" if link else "") if x) or "none"
+    return kind, f"[code: {tag}] {body}"[:150]
+
+
 def handle_bounce(text: str) -> int:
     marked = 0
+    kind, snippet = bounce_kind(text)
     for address in set(a.lower() for a in EMAIL_RE.findall(text)):
         for lead in Lead.objects.filter(email__iexact=address).exclude(status=Lead.Status.BOUNCED):
             lead.status = Lead.Status.BOUNCED
             lead.save(update_fields=["status", "updated_at"])
-            Suppression.objects.get_or_create(email=address, defaults={"reason": "bounced"})
-            log(f"Email to {lead.name} bounced — address removed.", "warning", lead=lead)
+            Suppression.objects.get_or_create(email=address, defaults={"reason": f"bounced ({kind}): {snippet}"[:200]})
+            log(f"Email to {lead.name} bounced ({kind}): {snippet}", "warning", lead=lead)
             marked += 1
     return marked
 
@@ -99,7 +126,7 @@ def classify(lead: Lead, text: str) -> dict:
     ours = lead.messages.filter(direction=Message.Direction.OUT, status=Message.Status.SENT).order_by("-sent_at").first()
     data = llm.ask_json(CLASSIFY_PROMPT.format(ours=ours.body[:1500] if ours else "(none)", theirs=text[:3000]), llm.cheap())
     category = str(data.get("category", "other")).strip().lower()
-    if category not in {"interested", "question", "not_interested", "unsubscribe", "out_of_office", "other"}:
+    if category not in {"interested", "question", "not_now", "not_interested", "unsubscribe", "out_of_office", "other"}:
         category = "other"
     return {"category": category, "summary": str(data.get("summary", ""))[:500]}
 
@@ -114,7 +141,14 @@ def process_raw(raw: bytes) -> str | None:
     text = body_text(msg)
 
     if any(sender.startswith(prefix) for prefix in BOUNCE_SENDERS):
-        return "bounce" if handle_bounce(text) else None
+        from . import campaigns
+        marked = handle_bounce(text)
+        if marked:
+            hits = [l for a in set(x.lower() for x in EMAIL_RE.findall(text))
+                    for l in Lead.objects.filter(email__iexact=a, campaign__isnull=False)]
+            campaigns.flag_complaint(text, hits)
+            campaigns.health_check()
+        return "bounce" if marked else None
 
     lead = match_lead(sender, msg.get("In-Reply-To", ""), msg.get("References", ""))
     if not lead:
@@ -151,6 +185,9 @@ def process_raw(raw: bytes) -> str | None:
     ).update(status=Message.Status.REJECTED, error="Cancelled: they replied.")
 
     category = result["category"]
+    from . import campaigns
+    if category in ("unsubscribe", "not_interested", "other"):
+        campaigns.flag_complaint(new_text, [lead])
     if category == "unsubscribe":
         lead.status = Lead.Status.UNSUBSCRIBED
         if lead.email:
@@ -159,6 +196,9 @@ def process_raw(raw: bytes) -> str | None:
     elif category == "not_interested":
         lead.status = Lead.Status.NOT_INTERESTED
         log(f"{lead.name} isn't interested: {result['summary']}", lead=lead)
+    elif category == "not_now":
+        lead.status = Lead.Status.REPLIED
+        log(f"{lead.name} says not now: {result['summary']}", lead=lead)
     elif category == "out_of_office":
         log(f"{lead.name} sent an auto-reply; follow-ups continue later.", lead=lead)
         lead.save()
@@ -166,6 +206,8 @@ def process_raw(raw: bytes) -> str | None:
     else:
         lead.status = Lead.Status.INTERESTED if category == "interested" else Lead.Status.REPLIED
         lead.save()
+        if category == "interested":
+            campaigns.alert_interested(lead, result["summary"])  # flagged to you at once
         writer.draft_reply(lead, category)
         return category
     lead.save()
@@ -213,3 +255,37 @@ def _check_one(address: str, password: str, days: int) -> int:
         except Exception:
             pass
     return handled
+
+
+def backfill_bounce_reasons(days: int = 21) -> int:
+    """Read the bounce notices already in the inboxes and record the real reason for addresses
+    that were marked bounced before reasons were being kept. Read-only (BODY.PEEK)."""
+    since = (timezone.now() - timedelta(days=days)).strftime("%d-%b-%Y")
+    fixed = 0
+    for address, password in accounts():
+        imap = imaplib.IMAP4_SSL(settings.IMAP_HOST)
+        try:
+            imap.login(address, password)
+            imap.select("INBOX", readonly=True)
+            status, data = imap.search(None, f'(SINCE {since} FROM "mailer-daemon")')
+            if status != "OK":
+                continue
+            for num in data[0].split()[-300:]:
+                status, parts = imap.fetch(num, "(BODY.PEEK[])")
+                if status != "OK" or not parts or not isinstance(parts[0], tuple):
+                    continue
+                text = body_text(email.message_from_bytes(parts[0][1]))
+                kind, snippet = bounce_kind(text)
+                for found in set(a.lower() for a in EMAIL_RE.findall(text)):
+                    fixed += Suppression.objects.filter(
+                        Q(reason__startswith="bounced (refused)") | ~Q(reason__contains="[code:"),
+                        email__iexact=found, reason__startswith="bounced").update(
+                        reason=f"bounced ({kind}): {snippet}"[:200])
+        except (imaplib.IMAP4.error, OSError):
+            continue  # an inbox that won't log in just can't be read
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+    return fixed

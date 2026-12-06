@@ -1,0 +1,15 @@
+{% extends "agent/base.html" %}
+{% block title %}Edit campaign{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Campaign {{ campaign.key }}</h1><div class="sub">Changes apply on the next check-in.</div></div></div>
+<form method="post" class="card">{% csrf_token %}
+  {% for field in form %}
+  <div style="margin-bottom:14px">
+    <label>{{ field.label }}</label>{{ field }}
+    {% if field.help_text %}<div class="muted small">{{ field.help_text }}</div>{% endif %}
+    {{ field.errors }}
+  </div>
+  {% endfor %}
+  <div class="row"><button class="btn primary">Save</button><a class="btn" href="{% url 'campaigns' %}">Cancel</a></div>
+</form>
+{% endblock %}

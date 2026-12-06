@@ -8,7 +8,7 @@ import requests
 from django.conf import settings
 
 from ..contacts import social_url
-from ..models import AgentConfig, Lead, Market, SearchRun, log
+from ..models import AgentConfig, Campaign, Lead, Market, SearchRun, log, tag_label
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
@@ -105,8 +105,12 @@ def overpass_query(area_id: int, tag: str, limit: int, contactable_only: bool = 
     - union:   one lookup per contact key (the format proven to work; tried first)
     - pattern: one lookup using a key pattern (lighter, untested on the live server)
     - plain:   no contact filter at all (always valid; the website scan sorts it out)"""
-    key, value = [part.strip() for part in tag.split("=", 1)]
-    base = f'["{key}"="{value}"]["name"]'
+    if tag.startswith("name~"):  # businesses whose NAME matches, for niches OpenStreetMap has no tag for
+        regex = tag[5:].replace('"', "")
+        base = f'["name"~"{regex}",i]'
+    else:
+        key, value = [part.strip() for part in tag.split("=", 1)]
+        base = f'["{key}"="{value}"]["name"]'
     head = f"[out:json][timeout:90];area(id:{area_id})->.a;"
     tail = f"out center tags {limit};"
     if not contactable_only or style == "plain":
@@ -165,7 +169,7 @@ def parse_element(element: dict, city: str, tag: str) -> dict | None:
     )
     return {
         "name": name[:255],
-        "category": tag.split("=", 1)[1].replace("_", " "),
+        "category": tag_label(tag),
         "city": city,
         "address": address[:255],
         "phone": (_first(tags, "contact:whatsapp") or _first(tags, "phone", "contact:phone", "contact:mobile"))[:60],
@@ -186,6 +190,8 @@ def discover(city: str, tag: str, limit: int = 60, market: Market | None = None,
              run: SearchRun | None = None) -> int:
     if contactable_only is None:
         contactable_only = AgentConfig.get().only_contactable
+    if tag.startswith("niche="):
+        return 0  # no OpenStreetMap tag for this niche; Foursquare covers it
     area_id = cached_area_id(city, market)
     if not area_id:
         log(f"Couldn't find the area for '{city}' on OpenStreetMap.", "warning")
@@ -212,19 +218,22 @@ def _create_lead(data: dict, market: Market | None, run: SearchRun | None = None
 
     if data.get("email") and not usable_email(data["email"]):
         data["email"] = ""
-    lead = Lead(market=market, search_run=run, **data)
+    from ..regions import tz_for
+    campaign = run.campaign if run is not None and run.campaign_id else None
+    lead = Lead(market=market, search_run=run, campaign=campaign,
+                timezone=tz_for(data.get("city", ""), market.timezone if market else ""), **data)
     if lead.email:
         lead.email_found_at = timezone.now()
     lead.save()
     return lead
 
 
-def search_plan(config: AgentConfig) -> list[tuple[Market, str, str]]:
+def search_plan(config: AgentConfig, campaign: Campaign | None = None) -> list[tuple[Market, str, str]]:
     """Every (market, city, sector) combination, interleaved so each country and sector gets a turn
-    instead of exhausting one city first."""
-    markets = list(Market.objects.filter(enabled=True))
+    instead of exhausting one city first. A campaign searches only its own countries and niche."""
+    markets = list(campaign.markets.all()) if campaign else list(Market.objects.filter(enabled=True))
     longest = max((len(m.city_list) for m in markets), default=0)
-    tags = config.categories
+    tags = campaign.tag_list if campaign else config.categories
     plan = []
     for i in range(longest):
         for t in range(len(tags)):
@@ -359,13 +368,26 @@ def pick_search(plan, candidates: list, rates: dict) -> int:
     return max(window, key=lambda i: (expected_rate(plan[i][2], rates, core), -window.index(i)))
 
 
+_cursors: dict = {}
+
+
+def campaign_cursor(campaign, size: int) -> int:
+    return _cursors.get(campaign.pk, 0) % max(1, size)
+
+
 def discover_next(config: AgentConfig | None = None, limit: int = 60) -> int:
     """Search the next country/city/sector in rotation, on Foursquare (when set up and within the
     monthly free allowance) and on OpenStreetMap."""
     from . import foursquare
 
     config = config or AgentConfig.get()
-    plan = search_plan(config)
+    from . import campaigns
+    campaign = campaigns.next_to_search()
+    if campaign is None and Campaign.objects.filter(active=True).exists():
+        return 0  # every live campaign has enough leads in stock
+    plan = search_plan(config, campaign)
+    if campaign:
+        config.discovery_cursor = campaign_cursor(campaign, len(plan))
     if not plan:
         log("Enable at least one market (Markets page) and add sectors in Settings so the agent can find businesses.", "warning")
         return 0
@@ -384,7 +406,7 @@ def discover_next(config: AgentConfig | None = None, limit: int = 60) -> int:
     balanced = [i for i in good if not is_crowded_sector(plan[i][2], shares, config.max_sector_share)]
     config.discovery_cursor = pick_search(plan, balanced or good or order, all_rates)
     market, city, tag = plan[config.discovery_cursor]
-    run = SearchRun.objects.create(market=market, city=city, tag=tag)
+    run = SearchRun.objects.create(market=market, city=city, tag=tag, campaign=campaign)
     found = 0
     if foursquare.available(config):
         try:
@@ -400,10 +422,16 @@ def discover_next(config: AgentConfig | None = None, limit: int = 60) -> int:
         # Move on rather than repeating this exact search (and its Foursquare call) every minute;
         # it comes round again later in the rotation.
         config.discovery_cursor = (config.discovery_cursor + 1) % len(plan)
-        config.save(update_fields=["discovery_cursor"])
+        if campaign:
+            _cursors[campaign.pk] = config.discovery_cursor
+        else:
+            config.save(update_fields=["discovery_cursor"])
         raise
     run.businesses = found
     run.save(update_fields=["businesses"])
     config.discovery_cursor = (config.discovery_cursor + 1) % len(plan)
-    config.save(update_fields=["discovery_cursor"])
+    if campaign:
+        _cursors[campaign.pk] = config.discovery_cursor
+    else:
+        config.save(update_fields=["discovery_cursor"])
     return found

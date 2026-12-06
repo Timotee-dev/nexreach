@@ -1,8 +1,10 @@
-"""Talks to Claude.
+"""Talks to the AI that researches and writes.
 
-Default backend runs Claude Code in headless mode (`claude -p`), so it uses the
-Claude subscription you're logged into — no API key needed.
-Set LLM_BACKEND=api in .env to use ANTHROPIC_API_KEY instead.
+LLM_BACKEND (in .env):
+  claude_cli  Claude Code on this computer (`claude -p`), using the Claude subscription you're logged into.
+  api         the Anthropic API (ANTHROPIC_API_KEY).
+  openai      any OpenAI-compatible service: Gemini, Groq, OpenAI, a local Ollama... (LLM_PROVIDER, LLM_API_KEY, LLM_MODEL).
+              No Claude login or Claude account needed, so it can run on a server on its own.
 """
 import json
 import re
@@ -137,7 +139,68 @@ def _api(prompt: str) -> str:
     return "".join(block.text for block in resp.content if getattr(block, "type", "") == "text")
 
 
+PROVIDER_URLS = {
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "groq": "https://api.groq.com/openai/v1",
+    "openai": "https://api.openai.com/v1",
+    "ollama": "http://localhost:11434/v1",
+}
+CLAUDE_ALIASES = ("haiku", "sonnet", "opus", "claude")
+
+
+def _openai(prompt: str, model: str = "") -> str:
+    """Any OpenAI-compatible chat service. Same prompts; the reply is parsed by the same JSON reader."""
+    import requests
+
+    base = (settings.LLM_BASE_URL or PROVIDER_URLS.get(settings.LLM_PROVIDER, "")).rstrip("/")
+    if not base:
+        raise LLMError("Set LLM_PROVIDER (gemini, groq, openai or ollama) or LLM_BASE_URL in .env.")
+    key = settings.LLM_API_KEY
+    if not key and settings.LLM_PROVIDER != "ollama":
+        raise LLMError("Set LLM_API_KEY in .env for your AI provider.")
+    if not model or model.lower().startswith(CLAUDE_ALIASES):
+        model = settings.LLM_MODEL  # a Claude model name means nothing to another provider
+    if not model:
+        raise LLMError("Set LLM_MODEL in .env to the model your provider offers.")
+    body = {
+        "model": model,
+        "messages": [{"role": "system", "content": LEAN_SYSTEM}, {"role": "user", "content": clean(prompt)}],
+        "temperature": 0.6,
+        "max_tokens": 1500,
+    }
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    last = ""
+    for attempt in range(2):
+        try:
+            resp = requests.post(f"{base}/chat/completions", json=body, headers=headers, timeout=settings.LLM_TIMEOUT_SECONDS)
+        except requests.RequestException as exc:
+            last = str(exc)[:200]
+            continue
+        if resp.status_code == 429:
+            from datetime import timedelta
+            from django.utils import timezone
+            wait = resp.headers.get("Retry-After", "")
+            seconds = int(wait) if wait.isdigit() else 600
+            raise LLMLimit(f"The AI provider is rate-limiting us: {resp.text[:200]}", timezone.now() + timedelta(seconds=min(seconds, 3600)))
+        if resp.status_code >= 500:
+            last = f"HTTP {resp.status_code}: {resp.text[:150]}"
+            continue
+        if resp.status_code in (401, 403):
+            raise LLMError(f"The AI provider refused the key (HTTP {resp.status_code}). Check LLM_API_KEY in .env.")
+        if resp.status_code >= 400:
+            raise LLMError(f"AI provider error HTTP {resp.status_code}: {resp.text[:300]}")
+        try:
+            return str(resp.json()["choices"][0]["message"]["content"] or "")
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"Unexpected reply from the AI provider: {resp.text[:300]}") from exc
+    raise LLMError(f"Couldn't reach the AI provider: {last}")
+
+
 def ask(prompt: str, model: str = "") -> str:
+    if settings.LLM_BACKEND == "openai":
+        return _openai(prompt, model)
     if settings.LLM_BACKEND == "api":
         return _api(prompt)
     return _claude_cli(prompt, model)
@@ -198,4 +261,6 @@ def ask_json(prompt: str, model: str = "") -> dict:
 
 
 def cheap() -> str:
+    if settings.LLM_BACKEND == "openai":
+        return settings.LLM_CHEAP_MODEL  # '' means use LLM_MODEL
     return getattr(settings, "RESEARCH_MODEL", "") or ""

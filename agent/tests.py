@@ -1,4 +1,5 @@
 """Tests run with Claude, Gmail and the web mocked out: python manage.py test agent"""
+import datetime
 from datetime import timedelta
 from email.message import EmailMessage
 from unittest import mock
@@ -313,7 +314,7 @@ class ViewTests(TestCase):
         r = self.client.post(reverse("lead_add"), {"name": "Foreign Co", "website": "https://foreign.co", "email": "x@foreign.co"})
         self.assertEqual(r.status_code, 302)
         self.assertTrue(Lead.objects.filter(name="Foreign Co", status="new").exists())
-        data = {f.name: getattr(AgentConfig.get(), f.name) for f in AgentConfig._meta.fields if f.name not in ("id", "updated_at", "discovery_cursor", "gigs_checked_at", "remotive_checked_at", "gig_source_pauses", "claude_paused_until")}
+        data = {f.name: getattr(AgentConfig.get(), f.name) for f in AgentConfig._meta.fields if f.name not in ("id", "updated_at", "discovery_cursor", "gigs_checked_at", "remotive_checked_at", "gig_source_pauses", "claude_paused_until", "last_weekly_report")}
         data["daily_send_limit"] = 12
         data["agent_enabled"] = "on"
         self.assertEqual(self.client.post(reverse("settings"), data).status_code, 302)
@@ -489,7 +490,7 @@ class GlobalMarketTests(TestCase):
         r = self.client.get(reverse("settings"))
         self.assertContains(r, "Sending &amp; compliance")
         self.assertContains(r, "Sectors to search")
-        data = {f.name: getattr(AgentConfig.get(), f.name) for f in AgentConfig._meta.fields if f.name not in ("id", "updated_at", "discovery_cursor", "gigs_checked_at", "remotive_checked_at", "gig_source_pauses", "claude_paused_until")}
+        data = {f.name: getattr(AgentConfig.get(), f.name) for f in AgentConfig._meta.fields if f.name not in ("id", "updated_at", "discovery_cursor", "gigs_checked_at", "remotive_checked_at", "gig_source_pauses", "claude_paused_until", "last_weekly_report")}
         for key in [k for k, v in data.items() if isinstance(v, bool)]:
             data[key] = "on" if data[key] else ""
         data["home_timezone"] = "Mars/Olympus"
@@ -1742,3 +1743,1054 @@ class ClosaTests(TestCase):
         self.assertTrue(any("live chat" in s for s in no_chat))
         has = research.site_signals(resp, 1, "<html><head><title>t</title></head><body><a href='https://wa.me/123'>x</a></body></html>")
         self.assertFalse(any("live chat" in s for s in has))
+
+
+# ---------------------------------------------------------------- campaigns
+
+from .models import Campaign, Market, SearchRun  # noqa: E402
+from .services import campaigns as camp, reports  # noqa: E402
+
+
+def make_campaigns():
+    uk, us, ca = (Market.objects.get(name=n) for n in ("United Kingdom", "United States", "Canada"))
+    a = Campaign.objects.create(key="A", name="Trades", inbox="me@gmail.com", sender_name="Nexora", company_name="Nexlab",
+                                signature="Nexora from Nexlab\nhttps://nexlab.example", niche_tags="craft=roofer",
+                                pitch_split=True, pitch_primary="website", pitch_secondary="automation",
+                                offer_primary="site offer", offer_secondary="automation offer")
+    a.markets.set([uk, us, ca])
+    return a, uk, us, ca
+
+
+class CampaignRulesTests(TestCase):
+    def setUp(self):
+        self.a, self.uk, self.us, self.ca = make_campaigns()
+
+    def lead(self, market=None, **kw):
+        kw.setdefault("name", "Acme Roofing"); kw.setdefault("email", "info@acme-roofing.com")
+        return Lead.objects.create(campaign=self.a, market=market or self.us, **kw)
+
+    def test_weak_site_gets_website_pitch_and_decent_site_gets_automation(self):
+        weak = self.lead(); camp.assign(weak, {"has_website": False, "signals": []})
+        self.assertEqual(weak.pitch, "website")
+        old = self.lead(name="B", email="info@b.com"); camp.assign(old, {"has_website": True, "signals": ["Footer copyright says 2019, so the site may not have been updated in a while."]})
+        self.assertEqual(old.pitch, "website")
+        good = self.lead(name="C", email="info@c.com"); camp.assign(good, {"has_website": True, "signals": ["Homepage took about 6s to load."]})
+        self.assertEqual(good.pitch, "automation")  # slowness is measured from Nigeria, so it is ignored
+
+    def test_uk_skips_webmail_and_unconfirmed_personal_addresses(self):
+        ok = {"has_website": True, "signals": []}
+        self.assertIn("UK", camp.assign(self.lead(self.uk, email="bob@gmail.com"), ok))
+        self.assertIn("UK", camp.assign(self.lead(self.uk, name="X", email="bob.smith@bobroofing.co.uk"), ok))
+        self.assertEqual(camp.assign(self.lead(self.uk, name="Y", email="bob.smith@bobroofing.co.uk"), {**ok, "ltd": True}), "")
+        self.assertEqual(camp.assign(self.lead(self.uk, name="Z", email="info@bobroofing.co.uk"), ok), "")
+
+    def test_canada_needs_an_email_published_on_their_site(self):
+        lead = self.lead(self.ca, email="info@maple.ca")
+        self.assertIn("Canada", camp.assign(lead, {"has_website": True, "signals": [], "site_emails": []}))
+        self.assertEqual(camp.assign(lead, {"has_website": True, "signals": [], "site_emails": ["info@maple.ca"]}), "")
+        self.assertIn("unsolicited", camp.assign(lead, {"has_website": True, "signals": [], "site_emails": ["info@maple.ca"], "no_solicit": True}))
+
+    def test_nigeria_is_excluded(self):
+        ng = Market.objects.get(name="Nigeria")
+        self.assertIn("Nigeria", camp.assign(self.lead(ng), {"has_website": True, "signals": []}))
+
+    def test_email_checker(self):
+        good = "Hi, I saw your roof repair page. We build fast sites. Want a free mockup?"
+        self.assertEqual(camp.check_email("quick question", good, 90), [])
+        self.assertTrue(camp.check_email("quick question", good + " https://x.com", 90))
+        self.assertTrue(camp.check_email("quick question", "We guarantee 30% more calls. Interested?", 90))
+        self.assertTrue(camp.check_email("one two three four five six seven eight nine", good, 90))
+        self.assertTrue(camp.check_email("quick question", "word " * 100 + "?", 90))
+        self.assertTrue(camp.check_email("quick question", "Hi there, great site.", 90))  # no question
+
+    def test_leads_without_a_provable_observation_are_skipped(self):
+        lead = self.lead(); lead.pitch = "website"; lead.contacts_checked_at = timezone.now()
+        lead.scan_cache = {"signals": [], "text": "We repair roofs in Dallas and offer free estimates.", "title": "Acme", "has_website": True}
+        lead.status = "qualified"; lead.save()
+        answers = [{"skip": False, "observation": "x", "evidence": "we have been family owned since 1950", "subject": "hello", "body": "Hi, ok?"}] * 2
+        with mock.patch("agent.services.llm.ask_json", side_effect=answers):
+            self.assertIsNone(writer.draft_initial(lead, AgentConfig.get()))
+        lead.refresh_from_db(); self.assertEqual(lead.status, "disqualified")
+        self.assertFalse(Message.objects.exists())
+
+    def test_true_observation_makes_a_checked_draft_with_signature_and_opt_out(self):
+        lead = self.lead(); lead.pitch = "automation"; lead.contacts_checked_at = timezone.now()
+        lead.scan_cache = {"signals": [], "text": "We repair roofs in Dallas and offer free estimates.", "title": "Acme", "has_website": True}
+        lead.status = "qualified"; lead.save()
+        cfg = AgentConfig.get(); cfg.opt_out_line = "Reply 'no thanks' to stop."; cfg.save()
+        ans = {"skip": False, "observation": "free estimates", "evidence": "offer free estimates", "subject": "quick question",
+               "body": "Hi, I saw you offer free estimates. Do enquiries ever sit unanswered while you are on a roof?"}
+        with mock.patch("agent.services.llm.ask_json", return_value=ans):
+            msg = writer.draft_initial(lead, cfg)
+        self.assertEqual(msg.error, "")
+        self.assertIn("Nexora from Nexlab", msg.body); self.assertIn("no thanks", msg.body)
+        lead.refresh_from_db(); self.assertEqual(lead.status, "drafted"); self.assertEqual(lead.scan_cache, {})
+        self.assertEqual(lead.evidence, "offer free estimates")
+
+    def test_style_problems_flag_the_draft(self):
+        lead = self.lead(); lead.pitch = "automation"; lead.contacts_checked_at = timezone.now()
+        lead.scan_cache = {"signals": [], "text": "We repair roofs in Dallas and offer free estimates.", "title": "Acme", "has_website": True}
+        lead.status = "qualified"; lead.save()
+        ans = {"skip": False, "observation": "o", "evidence": "offer free estimates", "subject": "quick question",
+               "body": "Hi, we guarantee 40% more jobs. Interested?"}
+        with mock.patch("agent.services.llm.ask_json", return_value=ans):
+            msg = writer.draft_initial(lead, AgentConfig.get())
+        self.assertTrue(msg.error.startswith("Check:"))
+        client_user = User.objects.create_user("u", password="p"); self.client.force_login(client_user)
+        self.client.post(reverse("approve_all"))
+        msg.refresh_from_db(); self.assertEqual(msg.status, "draft")  # approve-all leaves flagged drafts alone
+
+
+@override_settings(**GMAIL)
+class CampaignSendingTests(TestCase):
+    def setUp(self):
+        self.a, self.uk, self.us, self.ca = make_campaigns()
+        self.cfg = AgentConfig.get(); self.cfg.sends_per_tick = 100; self.cfg.postal_address = "1 Road"; self.cfg.save()
+
+    def approved(self, market, tz, pitch="website", n=1, kind="initial", name="L"):
+        out = []
+        for i in range(n):
+            lead = Lead.objects.create(name=f"{name}{market.pk}{pitch}{i}{kind}", email=f"{name}{market.pk}{pitch}{i}{kind}@biz.com", campaign=self.a,
+                                       market=market, timezone=tz, pitch=pitch, status="drafted")
+            out.append(Message.objects.create(lead=lead, direction="out", kind=kind, status="approved", subject="s", body="b"))
+        return out
+
+    def at(self, hour_utc, day=11):  # 11 Nov 2026 is a Wednesday
+        return mock.patch("django.utils.timezone.now", return_value=timezone.datetime(2026, 11, day, hour_utc, 5, tzinfo=datetime.timezone.utc))
+
+    def test_window_is_9_to_11_in_the_recipients_own_time(self):
+        london = self.approved(self.uk, "Europe/London")[0]
+        la = self.approved(self.us, "America/Los_Angeles")[0]
+        with self.at(10):  # 10:05 London, 02:05 Los Angeles
+            self.assertEqual(mailer.cold_hold_reason(london, self.cfg), "")
+            self.assertEqual(mailer.cold_hold_reason(la, self.cfg), "outside_hours")
+        with self.at(18):  # 18:05 UTC = 10:05 Los Angeles
+            self.assertEqual(mailer.cold_hold_reason(la, self.cfg), "")
+            self.assertEqual(mailer.cold_hold_reason(london, self.cfg), "outside_hours")
+        with self.at(10, day=14):  # a Saturday
+            self.assertEqual(mailer.cold_hold_reason(london, self.cfg), "outside_hours")
+
+    def test_old_campaign_is_frozen_while_campaigns_run(self):
+        legacy = Lead.objects.create(name="Old", email="o@o.com", market=self.uk, status="drafted")
+        msg = Message.objects.create(lead=legacy, direction="out", kind="initial", status="approved", subject="s", body="b")
+        with self.at(10):
+            self.assertEqual(mailer.cold_hold_reason(msg, self.cfg), "legacy_paused")
+            self.cfg.legacy_sending = True; self.cfg.save()
+            self.assertEqual(mailer.cold_hold_reason(msg, self.cfg), "")
+
+    def test_paused_campaign_sends_nothing(self):
+        m = self.approved(self.uk, "Europe/London")[0]
+        self.a.paused = True; self.a.save()
+        with self.at(10):
+            self.assertEqual(mailer.cold_hold_reason(m, self.cfg), "paused")
+
+    def _plan(self, ready, connections=None):
+        return [m for m, _ in mailer.plan_campaign(self.a, ready, connections or {"me@gmail.com": object()}, self.cfg)]
+
+    def test_daily_cap_of_35_includes_follow_ups_and_followups_go_first(self):
+        ready = self.approved(self.uk, "Europe/London", "website", 20) + self.approved(self.uk, "Europe/London", "automation", 20)
+        fu = self.approved(self.uk, "Europe/London", "website", 3, kind="followup", name="F")
+        self.a.region_shares = "35,0,0"; self.a.save()
+        chosen = self._plan(ready + fu)
+        self.assertEqual(chosen[0].kind, "followup"); self.assertEqual(sum(m.kind == "followup" for m in chosen), 3)
+        for m in chosen:  # pretend they were sent
+            m.status = "sent"; m.sent_at = timezone.now(); m.sender = "me@gmail.com"; m.save()
+        more = self.approved(self.uk, "Europe/London", "website", 40, name="Z")
+        self.assertEqual(len(self._plan(more)), 35 - len(chosen))
+
+    def test_each_pitch_gets_at_most_half_the_new_emails(self):
+        self.a.region_shares = "35,0,0"; self.a.save()
+        ready = self.approved(self.uk, "Europe/London", "website", 30)  # only website leads are ready
+        chosen = self._plan(ready)
+        self.assertEqual(len(chosen), 18)  # half of 35 rounded up; the automation side is NOT back-filled with website emails
+
+    def test_regions_share_the_day_and_unused_slots_move_down(self):
+        uk = self.approved(self.uk, "Europe/London", "website", 20, name="U")
+        east = self.approved(self.us, "America/New_York", "automation", 20, name="E")
+        chosen = self._plan(uk + east)
+        self.assertEqual(sum(m.lead.region == 1 for m in chosen), 15)   # UK gets its 15
+        self.assertEqual(sum(m.lead.region == 2 for m in chosen), 10)   # US East gets its 10
+        only_east = self._plan(east)  # no UK leads waiting: their slots move down to US East
+        self.assertEqual(len(only_east), 18)  # 10 own + 15 spilled = 25, but one pitch is capped at half the day (18)
+
+    def test_nothing_sent_from_a_campaign_without_its_inbox(self):
+        ready = self.approved(self.uk, "Europe/London")
+        self.assertEqual(mailer.plan_campaign(self.a, ready, {"other@gmail.com": object()}, self.cfg), [])
+
+
+class CampaignFollowUpTests(TestCase):
+    def setUp(self):
+        self.a, self.uk, self.us, self.ca = make_campaigns()
+
+    def sent(self, days_ago, followups=0):
+        lead = Lead.objects.create(name="L", email="l@l.com", campaign=self.a, market=self.us, status="contacted",
+                                   pitch="website", followups_sent=followups)
+        Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b",
+                               sent_at=timezone.now() - timedelta(days=days_ago, hours=1))
+        return lead
+
+    def test_followups_fall_on_day_3_and_day_7_from_the_first_email(self):
+        cfg = AgentConfig.get()
+        self.assertEqual(camp.followups_due(cfg), [])
+        lead = self.sent(2); self.assertEqual(camp.followups_due(cfg), [])
+        lead.delete(); lead = self.sent(3); self.assertEqual(camp.followups_due(cfg), [lead])
+        lead.followups_sent = 1; lead.save(); self.assertEqual(camp.followups_due(cfg), [])   # next one is due on day 7
+        Message.objects.filter(lead=lead).update(sent_at=timezone.now() - timedelta(days=7, hours=1))
+        self.assertEqual(camp.followups_due(cfg), [lead])
+        lead.followups_sent = 2; lead.save(); self.assertEqual(camp.followups_due(cfg), [])  # two at most
+
+    def test_a_reply_stops_follow_ups(self):
+        lead = self.sent(4); lead.status = "replied"; lead.save()
+        self.assertEqual(camp.followups_due(AgentConfig.get()), [])
+
+    def test_followup_is_short_and_signed(self):
+        lead = self.sent(3)
+        first = lead.messages.first(); first.body = "word " * 80 + "\n\nsig"; first.save()
+        ans = {"subject": "re", "body": "Hi, one more idea: we can send a mockup. Worth a look?"}
+        with mock.patch("agent.services.llm.ask_json", return_value=ans) as ask:
+            msg = writer.draft_followup(lead, AgentConfig.get())
+        self.assertIn("Nexora from Nexlab", msg.body)
+        self.assertIn("Under 62 words", ask.call_args[0][0])  # 70% of 80 words: shorter than the first
+
+
+class CampaignSafetyTests(TestCase):
+    def setUp(self):
+        self.a, self.uk, self.us, self.ca = make_campaigns()
+
+    def emailed(self, n, bounced):
+        for i in range(n):
+            lead = Lead.objects.create(name=f"L{i}", email=f"l{i}@d{i}.com", campaign=self.a, market=self.us, pitch="website",
+                                       status="bounced" if i < bounced else "contacted")
+            Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=timezone.now())
+
+    def test_bounces_above_3_percent_pause_the_campaign(self):
+        self.emailed(40, 1); self.assertEqual(camp.health_check(), 0)
+        Lead.objects.filter(status="contacted").first().delete()  # keep it simple: 1 of 39 = 2.6%
+        self.assertEqual(camp.health_check(), 0)
+        Lead.objects.filter(pk=Lead.objects.filter(status="contacted").first().pk).update(status="bounced")  # 2 of 39 = 5.1%
+        self.assertEqual(camp.health_check(), 1)
+        self.a.refresh_from_db(); self.assertTrue(self.a.paused); self.assertIn("Bounce rate", self.a.paused_reason)
+
+    def test_too_few_emails_to_judge(self):
+        self.emailed(10, 5); self.assertEqual(camp.health_check(), 0)
+
+    def test_spam_complaint_pauses_at_once(self):
+        lead = Lead.objects.create(name="L", email="l@l.com", campaign=self.a, market=self.us)
+        self.assertTrue(camp.flag_complaint("I'm reporting this as spam", [lead]))
+        self.a.refresh_from_db(); self.assertTrue(self.a.paused)
+        self.assertEqual(Activity.objects.filter(level="error", text__contains="PAUSED").count(), 1)
+
+    def test_normal_reply_does_not_pause(self):
+        lead = Lead.objects.create(name="L", email="l@l.com", campaign=self.a, market=self.us)
+        self.assertFalse(camp.flag_complaint("Sounds good, can we talk Tuesday?", [lead]))
+
+    def test_interested_reply_is_flagged_and_drafted_for_approval_not_sent(self):
+        lead = Lead.objects.create(name="Roofer", email="r@roof.com", campaign=self.a, market=self.us, status="contacted", pitch="website")
+        out = Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b",
+                                     message_id="<o1@x>", sent_at=timezone.now())
+        raw = raw_email("Roofer <r@roof.com>", "Yes please, call me tomorrow", in_reply_to="<o1@x>")
+        with fake_claude(classify={"category": "interested", "summary": "wants a call"}):
+            self.assertEqual(inbox.process_raw(raw), "interested")
+        lead.refresh_from_db(); self.assertEqual(lead.status, "interested")
+        self.assertTrue(Activity.objects.filter(text__startswith="INTERESTED").exists())
+        reply = Message.objects.get(kind="reply"); self.assertEqual(reply.status, "draft")
+
+    def test_not_now_is_its_own_category_and_stops_follow_ups(self):
+        lead = Lead.objects.create(name="R", email="r@roof.com", campaign=self.a, market=self.us, status="contacted", pitch="website")
+        Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b",
+                               message_id="<o2@x>", sent_at=timezone.now() - timedelta(days=5))
+        with fake_claude(classify={"category": "not_now", "summary": "busy till spring"}):
+            self.assertEqual(inbox.process_raw(raw_email("R <r@roof.com>", "Not right now, maybe spring", in_reply_to="<o2@x>", msg_id="<r2@x>")), "not_now")
+        self.assertEqual(camp.followups_due(AgentConfig.get()), [])
+        self.assertFalse(Message.objects.filter(kind="reply").exists())
+
+
+class CampaignDedupeTests(TestCase):
+    def setUp(self):
+        self.a, self.uk, self.us, self.ca = make_campaigns()
+        self.b = Campaign.objects.create(key="B", name="Closa", inbox="two@gmail.com", niche_tags="niche=med spa", pitch_primary="closa")
+
+    def test_a_business_already_emailed_is_never_emailed_from_the_other_inbox(self):
+        done = Lead.objects.create(name="Glow", email="info@glow.com", campaign=self.a, market=self.us, status="contacted")
+        Message.objects.create(lead=done, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=timezone.now())
+        same_domain = Lead.objects.create(name="Glow Clinic", email="bookings@glow.com", campaign=self.b, market=self.us, status="qualified")
+        other = Lead.objects.create(name="Other", email="info@other.com", campaign=self.b, market=self.us, status="qualified")
+        camp.dedupe_against_history()
+        same_domain.refresh_from_db(); other.refresh_from_db()
+        self.assertEqual(same_domain.status, "disqualified"); self.assertEqual(other.status, "qualified")
+
+    def test_gmail_style_addresses_dedupe_only_on_the_exact_address(self):
+        done = Lead.objects.create(name="A", email="bob@gmail.com", campaign=self.a, market=self.us, status="contacted")
+        Message.objects.create(lead=done, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=timezone.now())
+        other = Lead.objects.create(name="B", email="sue@gmail.com", campaign=self.b, market=self.us, status="qualified")
+        camp.dedupe_against_history(); other.refresh_from_db(); self.assertEqual(other.status, "qualified")
+
+
+class CampaignReportTests(TestCase):
+    def test_report_counts_and_verdict(self):
+        a, uk, us, ca = make_campaigns()
+        for i in range(6):
+            lead = Lead.objects.create(name=f"L{i}", email=f"l{i}@d{i}.com", campaign=a, market=us if i % 2 else uk, pitch="website" if i < 3 else "automation", status="contacted")
+            Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="quick question" if i < 3 else "hello", body="b", sent_at=timezone.now())
+        interested = Lead.objects.get(name="L0")
+        Message.objects.create(lead=interested, direction="in", kind="inbound", status="received", subject="re", body="yes", classification="interested")
+        interested.call_booked_at = timezone.now(); interested.save()
+        r = reports.build(a)
+        self.assertEqual((r["total"]["first"], r["total"]["replies"], r["total"]["positive"], r["total"]["calls"]), (6, 1, 1, 1))
+        self.assertEqual(r["pitches"]["website"]["positive"], 1); self.assertEqual(r["countries"]["United Kingdom"]["first"], 3)
+        self.assertFalse(r["verdict"]["ready"])
+        self.assertIn("quick question", r["best"][0][0])
+        self.assertIn("Campaign A", reports.as_text([r]))
+
+    def test_verdict_after_300_emails(self):
+        a, uk, us, ca = make_campaigns()
+        for i in range(300):
+            lead = Lead.objects.create(name=f"L{i}", email=f"l{i}@d{i}.com", campaign=a, market=us, pitch="website", status="contacted")
+            Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=timezone.now())
+        self.assertEqual(reports.verdict(a)["call"], "CHANGE THE NICHE")
+        for lead in Lead.objects.all()[:9]:
+            Message.objects.create(lead=lead, direction="in", kind="inbound", status="received", subject="re", body="yes", classification="interested")
+        self.assertEqual(reports.verdict(a)["call"], "KEEP")
+
+    def test_weekly_report_runs_once_on_sunday(self):
+        make_campaigns(); cfg = AgentConfig.get()
+        sunday = datetime.datetime(2026, 11, 15, 9, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch("django.utils.timezone.now", return_value=sunday), mock.patch("django.utils.timezone.localtime", return_value=sunday):
+            self.assertTrue(reports.weekly(cfg)); cfg.refresh_from_db(); self.assertFalse(reports.weekly(cfg))
+        self.assertFalse(reports.weekly(AgentConfig.get()) if timezone.localtime().weekday() != 6 else False)
+
+
+class SetupCampaignsTests(TestCase):
+    @override_settings(GMAIL_ADDRESS="main@gmail.com", GMAIL_APP_PASSWORD="x", EXTRA_GMAIL_ACCOUNTS=[("second@gmail.com", "y")])
+    def test_creates_both_campaigns_once_and_keeps_edits(self):
+        from django.core.management import call_command
+        from io import StringIO
+        call_command("setup_campaigns", stdout=StringIO())
+        a, b = Campaign.objects.get(key="A"), Campaign.objects.get(key="B")
+        self.assertEqual((a.inbox, b.inbox), ("main@gmail.com", "second@gmail.com"))
+        self.assertTrue(a.pitch_split); self.assertFalse(b.pitch_split)
+        self.assertNotIn("Nigeria", [m.name for m in a.markets.all()] + [m.name for m in b.markets.all()])
+        self.assertIn("United Arab Emirates", [m.name for m in b.markets.all()])
+        a.daily_cap = 20; a.save()
+        call_command("setup_campaigns", stdout=StringIO())
+        self.assertEqual(Campaign.objects.count(), 2); a.refresh_from_db(); self.assertEqual(a.daily_cap, 20)
+
+    def test_closa_offer_does_not_claim_customers(self):
+        from agent.management.commands.setup_campaigns import CLOSA_OFFER
+        self.assertIn("no customers", CLOSA_OFFER)
+
+
+class CampaignPagesTests(TestCase):
+    def test_pages_load(self):
+        make_campaigns()
+        user = User.objects.create_user("u", password="p"); self.client.force_login(user)
+        for name in ("campaigns", "reports", "dashboard", "outbox"):
+            self.assertEqual(self.client.get(reverse(name)).status_code, 200, name)
+        c = Campaign.objects.get()
+        self.assertEqual(self.client.get(reverse("campaign_edit", args=[c.pk])).status_code, 200)
+        self.client.post(reverse("campaign_toggle", args=[c.pk])); c.refresh_from_db(); self.assertTrue(c.paused)
+        self.assertContains(self.client.get(reverse("dashboard")), "is paused")
+
+
+class CampaignDiscoveryTests(TestCase):
+    def test_campaign_searches_only_its_countries_and_niche_and_tags_the_leads(self):
+        a, uk, us, ca = make_campaigns()
+        plan = discovery.search_plan(AgentConfig.get(), a)
+        self.assertEqual({m.name for m, _, _ in plan}, {"United Kingdom", "United States", "Canada"})
+        self.assertEqual({t for _, _, t in plan}, {"craft=roofer"})
+        run = SearchRun.objects.create(market=us, campaign=a, city="Houston, United States", tag="craft=roofer")
+        lead = discovery._create_lead({"name": "Gulf Roofing", "category": "roofer", "city": "Houston, United States",
+                                       "source": "osm", "source_id": "osm:node/1"}, us, run)
+        self.assertEqual(lead.campaign, a); self.assertEqual(lead.timezone, "America/Chicago")
+        self.assertEqual(lead.region, 2)
+        la = discovery._create_lead({"name": "LA Roofing", "category": "roofer", "city": "Los Angeles, United States",
+                                     "source": "osm", "source_id": "osm:node/2"}, us, run)
+        self.assertEqual((la.timezone, la.region), ("America/Los_Angeles", 3))
+
+    def test_name_pattern_query_for_clinics_has_no_osm_tag(self):
+        q = discovery.overpass_query(3600000001, "name~aesthetic|med ?spa", 50, contactable_only=False)
+        self.assertIn('["name"~"aesthetic|med ?spa",i]', q)
+
+    def test_idle_when_every_campaign_has_enough_leads(self):
+        a, *_ = make_campaigns()
+        self.assertEqual(camp.next_to_search(), a)
+        for i in range(70):
+            Lead.objects.create(name=f"R{i}", email=f"r{i}@d{i}.com", campaign=a, pitch="website" if i % 2 else "automation", status="qualified")
+        self.assertIsNone(camp.next_to_search())
+        self.assertEqual(discovery.discover_next(AgentConfig.get()), 0)
+
+
+@override_settings(GMAIL_ADDRESS="one@gmail.com", GMAIL_APP_PASSWORD="x",
+                   EXTRA_GMAIL_ACCOUNTS=[("two@gmail.com", "y"), ("three@gmail.com", "z")],
+                   INBOX_SAFE_CAP=35, CAMPAIGN_WARMUP_START=10, CAMPAIGN_WARMUP_STEP=3)
+class MultiInboxCampaignTests(TestCase):
+    def setUp(self):
+        self.a, self.uk, self.us, self.ca = make_campaigns()
+        old = Lead.objects.create(name="Old", email="old@old.com", campaign=self.a, market=self.uk)  # one@ has sent for months
+        Message.objects.create(lead=old, direction="out", kind="initial", status="sent", sender="one@gmail.com", subject="s",
+                               body="b", sent_at=timezone.now() - timedelta(days=90))
+        self.a.inbox = "one@gmail.com"; self.a.extra_inboxes = "two@gmail.com\nthree@gmail.com"
+        self.a.region_shares = "35,0,0"; self.a.save()
+        self.cfg = AgentConfig.get(); self.cfg.sends_per_tick = 100; self.cfg.save()
+        self.conns = {"one@gmail.com": 1, "two@gmail.com": 1, "three@gmail.com": 1}
+
+    def ready(self, n, pitch="website", kind="initial", name="L"):
+        out = []
+        for i in range(n):
+            lead = Lead.objects.create(name=f"{name}{pitch}{i}{kind}", email=f"{name}{pitch}{i}{kind}@biz.com", campaign=self.a,
+                                       market=self.uk, timezone="Europe/London", pitch=pitch, status="drafted")
+            out.append(Message.objects.create(lead=lead, direction="out", kind=kind, status="approved", subject="s", body="b"))
+        return out
+
+    def test_cap_grows_with_each_inbox_and_new_inboxes_warm_up(self):
+        # one@ is the main inbox (no warm-up); two@ and three@ are brand new: 10 each on day one
+        self.assertEqual(mailer.campaign_cap(self.a, self.cfg), 35 + 10 + 10)
+
+    def test_emails_are_spread_across_the_inboxes_within_each_cap(self):
+        plan = mailer.plan_campaign(self.a, self.ready(40) + self.ready(40, "automation"), self.conns, self.cfg)
+        per = {}
+        for _, inbox in plan:
+            per[inbox] = per.get(inbox, 0) + 1
+        self.assertEqual(sum(per.values()), 55)
+        self.assertEqual(per, {"one@gmail.com": 35, "two@gmail.com": 10, "three@gmail.com": 10})
+
+    def test_each_pitch_still_gets_half_of_the_combined_cap(self):
+        plan = mailer.plan_campaign(self.a, self.ready(60), self.conns, self.cfg)
+        self.assertEqual(len(plan), 28)  # half of 55, rounded up
+
+    def test_follow_ups_go_out_from_the_inbox_that_sent_the_first_email(self):
+        fu = self.ready(1, kind="followup", name="F")[0]
+        Message.objects.create(lead=fu.lead, direction="out", kind="initial", status="sent", subject="s", body="b",
+                               sent_at=timezone.now() - timedelta(days=3), sender="three@gmail.com")
+        plan = mailer.plan_campaign(self.a, [fu], self.conns, self.cfg)
+        self.assertEqual([(m.pk, i) for m, i in plan], [(fu.pk, "three@gmail.com")])
+
+    def test_a_dead_inbox_is_skipped_and_the_rest_carry_on(self):
+        plan = mailer.plan_campaign(self.a, self.ready(60), {"one@gmail.com": 1}, self.cfg)
+        self.assertEqual({i for _, i in plan}, {"one@gmail.com"})
+
+    def test_setup_campaigns_shares_out_unused_inboxes(self):
+        from django.core.management import call_command
+        from io import StringIO
+        Campaign.objects.all().delete()
+        call_command("setup_campaigns", stdout=StringIO())
+        a, b = Campaign.objects.get(key="A"), Campaign.objects.get(key="B")
+        self.assertEqual(a.inbox_list[0], "one@gmail.com"); self.assertEqual(b.inbox_list[0], "two@gmail.com")
+        self.assertEqual(sorted(a.inbox_list + b.inbox_list), ["one@gmail.com", "three@gmail.com", "two@gmail.com"])
+        call_command("setup_campaigns", stdout=StringIO())  # running again changes nothing
+        a.refresh_from_db(); b.refresh_from_db(); self.assertEqual(len(a.inbox_list) + len(b.inbox_list), 3)
+
+
+@override_settings(GMAIL_ADDRESS="one@gmail.com", GMAIL_APP_PASSWORD="x", EXTRA_GMAIL_ACCOUNTS=[("two@gmail.com", "y")])
+class CampaignEndToEndSendTests(TestCase):
+    @mock.patch("agent.services.mailer.smtplib.SMTP_SSL")
+    def test_send_approved_uses_the_campaign_inbox_and_signs_with_its_name(self, smtp_cls):
+        a, uk, us, ca = make_campaigns()
+        a.inbox = "one@gmail.com"; a.extra_inboxes = "two@gmail.com"; a.save()
+        cfg = AgentConfig.get(); cfg.postal_address = "1 Road"; cfg.save()
+        lead = Lead.objects.create(name="Roof", email="info@roof.co.uk", campaign=a, market=uk, timezone="Europe/London",
+                                   pitch="website", status="drafted")
+        Message.objects.create(lead=lead, direction="out", kind="initial", status="approved", subject="hi", body="b")
+        now = datetime.datetime(2026, 11, 11, 10, 5, tzinfo=datetime.timezone.utc)
+        with mock.patch("django.utils.timezone.now", return_value=now):
+            self.assertEqual(mailer.send_approved(cfg), 1)
+        m = Message.objects.get(); self.assertEqual(m.status, "sent"); self.assertIn(m.sender, ("one@gmail.com", "two@gmail.com"))
+        a.refresh_from_db(); self.assertIsNotNone(a.started_at)
+        sent = smtp_cls.return_value.__enter__.return_value.send_message.call_args[0][0]
+        self.assertIn("Nexora from Nexlab", sent["From"])
+
+
+# ---------------------------------------------------------------- response test
+
+from .models import ResponseTest  # noqa: E402
+from .services import response_test as rtest  # noqa: E402
+
+UTC = datetime.timezone.utc
+
+
+def make_b():
+    b = Campaign.objects.create(key="B", name="Closa", inbox="me@gmail.com", sender_name="Timothy", company_name="Closa",
+                                signature="Timothy from Closa\nhttps://closa.example", niche_tags="niche=med spa",
+                                pitch_primary="closa", offer_primary="Closa answers DMs within a minute. Early-access pilot.")
+    b.markets.set(Market.objects.filter(name__in=["United Arab Emirates", "United Kingdom", "United States"]))
+    return b
+
+
+def clinic(campaign, market_name, name, email="", channels=None, status="qualified", fit=70, **kw):
+    market = Market.objects.get(name=market_name)
+    return Lead.objects.create(name=name, email=email, campaign=campaign, market=market, timezone=market.timezone,
+                               website=f"https://{name.lower().replace(' ', '')}.example", status=status, fit_score=fit,
+                               site_channels={"instagram": f"https://www.instagram.com/{name.lower().replace(' ', '')}/"} if channels is None else channels,
+                               site_channels_checked_at=timezone.now(), pitch="closa", **kw)
+
+
+class ResponseGapTests(TestCase):
+    def test_gap_in_minutes_and_words(self):
+        sent = datetime.datetime(2026, 11, 13, 16, 40, tzinfo=UTC)
+        self.assertEqual(rtest.gap_minutes(sent, sent + timedelta(hours=3, minutes=10, seconds=59)), 190)
+        self.assertEqual(rtest.format_gap(190), "3 hours 10 minutes")
+        self.assertEqual(rtest.format_gap(45), "45 minutes"); self.assertEqual(rtest.format_gap(120), "2 hours")
+        self.assertEqual(rtest.format_gap(61), "1 hour 1 minute"); self.assertEqual(rtest.format_gap(0), "0 minutes")
+
+    def test_reply_before_sending_is_refused(self):
+        sent = datetime.datetime(2026, 11, 13, 16, 40, tzinfo=UTC)
+        with self.assertRaises(ValueError):
+            rtest.gap_minutes(sent, sent - timedelta(minutes=1))
+
+    def test_gap_is_right_across_a_clock_change(self):
+        london = rtest.ZoneInfo("Europe/London")  # clocks go forward on 28 March 2027 at 01:00
+        sent = datetime.datetime(2027, 3, 27, 23, 30, tzinfo=london)
+        reply = datetime.datetime(2027, 3, 28, 2, 30, tzinfo=london)
+        self.assertEqual(rtest.gap_minutes(sent, reply), 120)  # two real hours, not three
+
+    def test_typed_times_are_lagos_time(self):
+        typed = rtest.parse_typed("2026-11-13T19:40")
+        self.assertEqual(typed.astimezone(UTC), datetime.datetime(2026, 11, 13, 18, 40, tzinfo=UTC))
+        self.assertIsNone(rtest.parse_typed(""))
+        with self.assertRaises(ValueError):
+            rtest.parse_typed("yesterday evening")
+
+    def test_evening_window_shown_in_lagos_time(self):
+        day = datetime.date(2026, 11, 13)
+        self.assertEqual(rtest.evening_in_lagos("Asia/Dubai", day), ("7pm–9pm", "4pm–6pm"))
+        self.assertEqual(rtest.evening_in_lagos("Europe/London", day), ("7pm–9pm", "8pm–10pm"))      # winter
+        self.assertEqual(rtest.evening_in_lagos("Europe/London", datetime.date(2026, 7, 1)), ("7pm–9pm", "7pm–9pm"))  # summer
+
+
+class ResponseTestListTests(TestCase):
+    def setUp(self):
+        self.b = make_b()
+
+    def test_list_is_uae_then_uk_email_first_and_only_site_channels(self):
+        uk_email = clinic(self.b, "United Kingdom", "London Glow", "info@londonglow.co.uk")
+        uae_no_email = clinic(self.b, "United Arab Emirates", "Dubai Skin", status="no_email")
+        uae_email = clinic(self.b, "United Arab Emirates", "Dubai Glow", "info@dubaiglow.ae")
+        clinic(self.b, "United States", "Miami Glow", "info@miamiglow.com")                      # US left out for now
+        clinic(self.b, "United Kingdom", "No Links", "info@nolinks.co.uk", channels={})          # nothing on its own site
+        got = rtest.candidates()
+        self.assertEqual(got, [uae_email, uk_email, uae_no_email])
+        self.assertEqual(rtest.build_today(), 3)
+        self.assertEqual(rtest.build_today(), 0)   # running again adds nothing
+        self.assertEqual(ResponseTest.objects.get(lead=uae_email).channel, "instagram")
+
+    def test_whatsapp_link_from_their_site_is_used(self):
+        lead = clinic(self.b, "United Arab Emirates", "Wa Clinic", channels={"whatsapp": "+971501234567"})
+        rtest.build_today()
+        test = ResponseTest.objects.get(lead=lead); test.message = "Hi, how much is a facial?"; test.save()
+        self.assertEqual(test.channel, "whatsapp")
+        self.assertTrue(rtest.link_for(test).startswith("https://wa.me/971501234567?text=Hi"))
+
+    def test_at_most_twenty_a_day(self):
+        for i in range(25):
+            clinic(self.b, "United Kingdom", f"Clinic {i}", f"info@clinic{i}.co.uk")
+        self.assertEqual(rtest.build_today(), 20)
+        self.assertEqual(ResponseTest.objects.count(), 20)
+
+    def test_contacted_businesses_are_never_listed(self):
+        emailed = clinic(self.b, "United Kingdom", "Emailed", "info@emailed.co.uk", status="contacted")
+        Message.objects.create(lead=emailed, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=timezone.now())
+        drafted = clinic(self.b, "United Kingdom", "Drafted", "info@drafted.co.uk")
+        Message.objects.create(lead=drafted, direction="out", kind="initial", status="draft", subject="s", body="b")
+        clinic(self.b, "United Kingdom", "Same Domain", "bookings@emailed.co.uk")   # same business as one already emailed
+        blocked = clinic(self.b, "United Kingdom", "Blocked", "info@blocked.co.uk"); Suppression.objects.create(email="info@blocked.co.uk")
+        dmd = clinic(self.b, "United Kingdom", "Dmd", status="no_email", whatsapp_sent_at=timezone.now())
+        fresh = clinic(self.b, "United Kingdom", "Fresh", "info@fresh.co.uk")
+        self.assertEqual(rtest.candidates(), [fresh])
+
+    def test_unsent_listed_tests_expire_back_to_the_pool(self):
+        lead = clinic(self.b, "United Kingdom", "Old", "info@old.co.uk")
+        test = ResponseTest.objects.create(lead=lead, list_date=timezone.now().date() - timedelta(days=5), channel="instagram")
+        rtest.build_today(); test.refresh_from_db()
+        self.assertEqual(test.state, "expired")
+        self.assertFalse(Lead.objects.filter(rtest.in_test_q(), pk=lead.pk).exists())
+
+    def test_switch_in_settings_turns_the_list_off(self):
+        clinic(self.b, "United Kingdom", "One", "info@one.co.uk")
+        cfg = AgentConfig.get(); cfg.response_test_enabled = False; cfg.save()
+        self.assertEqual(rtest.build_today(cfg), 0)
+
+
+class ResponseTestMessageTests(TestCase):
+    def setUp(self):
+        self.b = make_b()
+        self.lead = clinic(self.b, "United Arab Emirates", "Dubai Glow", "info@dubaiglow.ae")
+        self.test = ResponseTest.objects.create(lead=self.lead, list_date=timezone.now().date(), channel="instagram")
+        self.site = {"title": "Dubai Glow", "text": "We offer HydraFacial treatments, laser hair removal and lip fillers in Jumeirah."}
+
+    def test_checker(self):
+        self.assertEqual(rtest.check_enquiry("Hi, how much is a HydraFacial and do you have anything this week?"), [])
+        self.assertTrue(rtest.check_enquiry("word " * 26))
+        self.assertTrue(rtest.check_enquiry("Hi, my name is Sarah, how much is a facial?"))
+        self.assertTrue(rtest.check_enquiry("Please book me in for a facial on Friday"))
+        self.assertTrue(rtest.check_enquiry("I'd like to book lip fillers, my number is 08012345678"))
+        self.assertTrue(rtest.check_enquiry("Is this ok with my diabetes medication?"))
+        self.assertTrue(rtest.check_enquiry("See https://x.com for what I want"))
+
+    def test_message_must_be_about_a_treatment_on_their_site(self):
+        good = {"skip": False, "treatment": "HydraFacial", "evidence": "We offer HydraFacial treatments",
+                "message": "Hi, how much is a HydraFacial please?"}
+        with mock.patch("agent.services.research.gather", return_value=self.site), mock.patch("agent.services.llm.ask_json", return_value=good):
+            self.assertTrue(rtest.write_enquiry(self.test))
+        self.test.refresh_from_db(); self.assertEqual(self.test.treatment, "HydraFacial")
+
+    def test_invented_treatment_is_skipped_and_lead_returns_to_pool(self):
+        bad = {"skip": False, "treatment": "Botox", "evidence": "we do botox for everyone", "message": "Hi, how much is Botox?"}
+        with mock.patch("agent.services.research.gather", return_value=self.site), mock.patch("agent.services.llm.ask_json", return_value=bad):
+            self.assertFalse(rtest.write_enquiry(self.test))
+        self.test.refresh_from_db(); self.assertEqual(self.test.state, "skipped")
+        self.assertFalse(Lead.objects.filter(rtest.in_test_q(), pk=self.lead.pk).exists())
+
+
+class ResponseTestOutcomeTests(TestCase):
+    def setUp(self):
+        self.b = make_b()
+        self.cfg = AgentConfig.get(); self.cfg.postal_address = "1 Road"; self.cfg.opt_out_line = "Reply 'no thanks' to stop."; self.cfg.save()
+        self.sent = timezone.now() - timedelta(hours=5)
+
+    def tested(self, name="Dubai Glow", email="info@dubaiglow.ae", market="United Arab Emirates", **kw):
+        lead = clinic(self.b, market, name, email, **kw)
+        test = ResponseTest.objects.create(lead=lead, list_date=timezone.now().date(), channel="instagram", message="Hi, how much is a facial?")
+        rtest.mark_sent(test, self.sent)
+        return lead, test
+
+    def answer(self, **kw):
+        base = {"subject": "your instagram enquiries", "pitch": "Closa answers messages like that within a minute, even after hours.",
+                "question": "Would an early-access pilot be worth a look?"}
+        return mock.patch("agent.services.llm.ask_json", return_value={**base, **kw})
+
+    def test_under_an_hour_is_a_fast_responder_with_no_pitch(self):
+        lead, test = self.tested()
+        rtest.mark_replied(test, self.sent + timedelta(minutes=59))
+        self.assertEqual(test.state, "fast"); self.assertEqual(test.gap_minutes, 59)
+        with self.answer() as ask:
+            self.assertEqual(rtest.draft_followups(self.cfg), 0)
+        self.assertFalse(ask.called); self.assertFalse(Message.objects.exists())
+        self.assertTrue(test.closing_message)                                      # still a polite closing to send by hand
+        self.assertFalse(Lead.objects.filter(rtest.in_test_q(), pk=lead.pk).exists())  # back in the normal pool
+
+    def test_exactly_one_hour_is_slow(self):
+        lead, test = self.tested()
+        rtest.mark_replied(test, self.sent + timedelta(minutes=60))
+        self.assertEqual(test.state, "slow")
+
+    def test_no_reply_after_24_hours_is_recorded_and_a_late_reply_does_not_change_it(self):
+        lead, test = self.tested()
+        self.assertEqual(rtest.expire_no_replies(self.sent + timedelta(hours=23, minutes=59)), 0)
+        self.assertEqual(rtest.expire_no_replies(self.sent + timedelta(hours=24)), 1)
+        test.refresh_from_db(); self.assertEqual(test.state, "no_reply")
+        with mock.patch("django.utils.timezone.now", return_value=self.sent + timedelta(hours=30)):
+            rtest.mark_replied(test, self.sent + timedelta(hours=26))
+        self.assertEqual(test.state, "no_reply"); self.assertEqual(test.gap_minutes, 26 * 60)
+
+    def test_closing_message_never_books_or_gives_details(self):
+        for text in rtest.CLOSINGS:
+            self.assertEqual(rtest.check_enquiry(text), [], text)
+
+    def test_slow_reply_followup_is_the_first_campaign_email_and_uses_only_logged_figures(self):
+        lead, test = self.tested()
+        rtest.mark_replied(test, self.sent + timedelta(hours=3, minutes=10))
+        with self.answer():
+            self.assertEqual(rtest.draft_followups(self.cfg), 1)
+        msg = Message.objects.get()
+        local = self.sent.astimezone(rtest.ZoneInfo("Asia/Dubai"))
+        self.assertEqual((msg.kind, msg.status, msg.error), ("initial", "draft", ""))
+        self.assertIn(f"on Instagram at {rtest._clock(local)} your time to test response time", msg.body)
+        self.assertIn("the reply took 3 hours 10 minutes.", msg.body)
+        self.assertIn("Timothy from Closa", msg.body); self.assertIn("1 Road", msg.body); self.assertIn("no thanks", msg.body)
+        self.assertLessEqual(camp.words(msg.body.split("\n\nTimothy from Closa")[0]), 90)
+        lead.refresh_from_db(); test.refresh_from_db()
+        self.assertEqual(lead.status, "drafted"); self.assertEqual(test.followup_message, msg)
+        with self.answer():
+            self.assertEqual(rtest.draft_followups(self.cfg), 0)   # never drafted twice
+
+    def test_no_reply_followup_says_so_honestly(self):
+        lead, test = self.tested()
+        rtest.expire_no_replies(self.sent + timedelta(hours=24)); test.refresh_from_db()
+        self.assertIn("I hadn't had a reply 24 hours later.", rtest.fact_sentence(test))
+
+    def test_extra_numbers_from_claude_flag_the_draft(self):
+        lead, test = self.tested()
+        rtest.mark_replied(test, self.sent + timedelta(hours=2))
+        with self.answer(pitch="Most clinics lose 40 enquiries a month this way."):
+            rtest.draft_followups(self.cfg)
+        self.assertTrue(Message.objects.get().error.startswith("Check:"))
+
+    def test_no_email_followup_waits_on_the_page_for_me_to_send_by_hand(self):
+        lead, test = self.tested("No Mail", "", status="no_email")
+        rtest.mark_replied(test, self.sent + timedelta(hours=2))
+        with self.answer():
+            rtest.draft_followups(self.cfg)
+        test.refresh_from_db()
+        self.assertFalse(Message.objects.exists())
+        self.assertIn("the reply took 2 hours.", test.followup_text); self.assertIn("Timothy from Closa", test.followup_text)
+
+    def test_followup_obeys_the_normal_email_rules(self):
+        lead, test = self.tested()
+        rtest.mark_replied(test, self.sent + timedelta(hours=2))
+        with self.answer():
+            rtest.draft_followups(self.cfg)
+        msg = Message.objects.get(); msg.status = "approved"; msg.save()
+        evening = datetime.datetime(2026, 11, 11, 16, 0, tzinfo=UTC)   # 8pm in Dubai, a Wednesday
+        morning = datetime.datetime(2026, 11, 11, 6, 5, tzinfo=UTC)    # 10:05am in Dubai
+        with mock.patch("django.utils.timezone.now", return_value=evening):
+            self.assertEqual(mailer.cold_hold_reason(msg, self.cfg), "outside_hours")
+        with mock.patch("django.utils.timezone.now", return_value=morning):
+            self.assertEqual(mailer.cold_hold_reason(msg, self.cfg), "")
+        # day 3 / day 7 follow-ups then run off this first email like any other
+        msg.status = "sent"; msg.sent_at = timezone.now() - timedelta(days=3, hours=1); msg.save()
+        lead.refresh_from_db(); lead.status = "contacted"; lead.save()
+        self.assertEqual(camp.followups_due(self.cfg), [lead])
+
+
+class ResponseTestExclusionTests(TestCase):
+    def setUp(self):
+        self.b = make_b()
+        self.cfg = AgentConfig.get(); self.cfg.postal_address = "1 Road"; self.cfg.save()
+
+    def listed(self, name="Dubai Glow", email="info@dubaiglow.ae", **kw):
+        lead = clinic(self.b, "United Arab Emirates", name, email, **kw)
+        return lead, ResponseTest.objects.create(lead=lead, list_date=timezone.now().date(), channel="instagram", message="Hi?")
+
+    def test_in_test_leads_get_no_normal_first_email(self):
+        lead, test = self.listed()
+        other = clinic(self.b, "United Arab Emirates", "Other Clinic", "info@other.ae")
+        drafted = []
+        with mock.patch("agent.services.writer.draft_initial", side_effect=lambda l, c=None: drafted.append(l.pk)):
+            loop.draft_batch(self.cfg)
+        self.assertEqual(drafted, [other.pk])
+        with mock.patch("agent.services.llm.ask_json") as ask:   # even asked directly, the writer refuses
+            self.assertIsNone(writer.draft_initial(lead, self.cfg))
+        self.assertFalse(ask.called)
+
+    def test_an_already_approved_normal_email_is_held_while_in_test(self):
+        lead, test = self.listed()
+        msg = Message.objects.create(lead=lead, direction="out", kind="initial", status="approved", subject="s", body="b")
+        morning = datetime.datetime(2026, 11, 11, 6, 5, tzinfo=UTC)
+        with mock.patch("django.utils.timezone.now", return_value=morning):
+            self.assertEqual(mailer.cold_hold_reason(msg, self.cfg), "in_response_test")
+            test.state = "fast"; test.save()
+            self.assertEqual(mailer.cold_hold_reason(msg, self.cfg), "")
+
+    def test_generic_dm_list_and_writer_leave_test_leads_alone(self):
+        lead, test = self.listed("No Mail", "", status="no_email", phone="+971501234567")
+        cfg = self.cfg; cfg.research_dm_leads = True; cfg.save()
+        with mock.patch("agent.services.writer.draft_whatsapp") as draft:
+            loop.whatsapp_batch(cfg)
+        self.assertFalse(draft.called)
+        user = User.objects.create_user("u", password="p"); self.client.force_login(user)
+        self.assertNotContains(self.client.get(reverse("call_list")), "No Mail")
+
+    def test_never_contacted_twice_across_both_paths(self):
+        lead, test = self.listed()
+        rtest.mark_sent(test, timezone.now() - timedelta(hours=4))
+        rtest.mark_replied(test, timezone.now() - timedelta(hours=1))
+        ans = {"subject": "your enquiries", "pitch": "Closa replies within a minute.", "question": "Worth a look?"}
+        with mock.patch("agent.services.llm.ask_json", return_value=ans):
+            rtest.draft_followups(self.cfg)
+            first = Message.objects.get()
+            # the normal pipeline never adds a second first email: asking again only rewrites the same follow-up
+            loop.draft_batch(self.cfg)
+            camp.dedupe_against_history()
+        lead.refresh_from_db()
+        self.assertEqual(lead.status, "drafted")                                   # not thrown out as its own duplicate
+        self.assertEqual(Message.objects.filter(kind="initial").exclude(status="rejected").count(), 1)
+        self.assertEqual(Message.objects.filter(kind="initial").exclude(status="rejected").get(), first)
+        # another record of the same business (same domain) can't be emailed or tested either
+        twin = clinic(self.b, "United Arab Emirates", "Dubai Glow Branch", "bookings@dubaiglow.ae")
+        self.assertNotIn(twin, rtest.candidates())
+        camp.dedupe_against_history(); twin.refresh_from_db()
+        self.assertEqual(twin.status, "disqualified")
+        # and once emailed, it is never listed for another test
+        self.assertNotIn(lead, rtest.candidates())
+
+    def test_fast_responder_gets_one_normal_first_email_and_no_second_test(self):
+        lead, test = self.listed()
+        rtest.mark_sent(test, timezone.now() - timedelta(minutes=30)); rtest.mark_replied(test)
+        self.assertEqual(test.state, "fast")
+        drafted = []
+        with mock.patch("agent.services.campaigns.draft_first", side_effect=lambda l, c: drafted.append(l.pk)):
+            loop.draft_batch(self.cfg)
+        self.assertEqual(drafted, [lead.pk])
+        self.assertNotIn(lead, rtest.candidates())
+
+
+class ResponseTestPageAndReportTests(TestCase):
+    def setUp(self):
+        self.b = make_b()
+        self.user = User.objects.create_user("u", password="p"); self.client.force_login(self.user)
+
+    def test_page_buttons_record_times_and_never_send_anything(self):
+        lead = clinic(self.b, "United Arab Emirates", "Dubai Glow", "info@dubaiglow.ae")
+        test = ResponseTest.objects.create(lead=lead, list_date=timezone.now().date(), channel="instagram", message="Hi, how much is a facial?")
+        page = self.client.get(reverse("response_test"))
+        self.assertContains(page, "https://ig.me/m/dubaiglow"); self.assertContains(page, "4pm–6pm Lagos time")
+        with mock.patch("requests.get") as get, mock.patch("requests.post") as post, mock.patch("agent.services.mailer.smtplib.SMTP_SSL") as smtp:
+            self.client.post(reverse("response_test_action", args=[test.pk]), {"action": "sent"})
+            test.refresh_from_db(); self.assertEqual(test.state, "sent"); self.assertIsNotNone(test.sent_at)
+            ResponseTest.objects.filter(pk=test.pk).update(sent_at=timezone.now() - timedelta(hours=2))
+            self.client.post(reverse("response_test_action", args=[test.pk]), {"action": "replied"})
+        self.assertFalse(get.called or post.called or smtp.called)
+        test.refresh_from_db(); self.assertEqual(test.state, "slow"); self.assertEqual(test.gap_minutes, 120)
+        self.assertContains(self.client.get(reverse("response_test")), "Closing message")
+
+    def test_typed_reply_time_and_bad_times(self):
+        lead = clinic(self.b, "United Arab Emirates", "Dubai Glow", "info@dubaiglow.ae")
+        sent = timezone.now() - timedelta(hours=3)
+        test = ResponseTest.objects.create(lead=lead, list_date=timezone.now().date(), channel="instagram", message="Hi?", state="sent", sent_at=sent)
+        typed = (sent + timedelta(minutes=40)).astimezone(rtest.LAGOS).strftime("%Y-%m-%dT%H:%M")
+        self.client.post(reverse("response_test_action", args=[test.pk]), {"action": "replied", "at": typed})
+        test.refresh_from_db()
+        self.assertEqual(test.state, "fast"); self.assertTrue(test.reply_time_typed); self.assertIn(test.gap_minutes, (39, 40))
+        other = clinic(self.b, "United Arab Emirates", "Two", "info@two.ae")
+        t2 = ResponseTest.objects.create(lead=other, list_date=timezone.now().date(), channel="instagram", message="Hi?", state="sent", sent_at=sent)
+        before = (sent - timedelta(hours=1)).astimezone(rtest.LAGOS).strftime("%Y-%m-%dT%H:%M")
+        self.client.post(reverse("response_test_action", args=[t2.pk]), {"action": "replied", "at": before})
+        t2.refresh_from_db(); self.assertEqual(t2.state, "sent")   # refused: reply before the message
+
+    def test_report_line_and_comparison_with_cold_email(self):
+        now = timezone.now()
+        def done(name, gap, state, positive=False):
+            lead = clinic(self.b, "United Arab Emirates", name, f"info@{name.lower()}.ae", status="contacted")
+            msg = Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=now)
+            ResponseTest.objects.create(lead=lead, list_date=now.date(), channel="instagram", state=state, sent_at=now - timedelta(days=1),
+                                        reply_at=now if gap else None, gap_minutes=gap, followup_message=msg)
+            if positive:
+                Message.objects.create(lead=lead, direction="in", kind="inbound", status="received", subject="re", body="yes", classification="interested")
+        done("Aaa", 120, "slow", positive=True); done("Bbb", 240, "slow"); done("Ccc", None, "no_reply")
+        fast = clinic(self.b, "United Arab Emirates", "Ddd", "info@ddd.ae")
+        ResponseTest.objects.create(lead=fast, list_date=now.date(), channel="instagram", state="fast", sent_at=now - timedelta(hours=2), reply_at=now, gap_minutes=20)
+        for i in range(4):   # normal cold email, no test
+            lead = clinic(self.b, "United Kingdom", f"Cold{i}", f"info@cold{i}.co.uk", status="contacted")
+            Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=now)
+        r = reports.response_test()
+        self.assertEqual((r["tests"], r["followups"], r["replies"], r["positive"]), (4, 3, 1, 1))
+        self.assertEqual(r["avg_gap"], round((120 + 240 + 20) / 3)); self.assertEqual(r["no_reply_share"], 25.0)
+        row = r["compare"][0]
+        self.assertEqual((row["test_followups"], row["test_positive"], row["cold_first"], row["cold_positive"]), (3, 1, 4, 0))
+        self.assertIn("Response test", reports.response_test_text(r))
+        self.assertContains(self.client.get(reverse("reports")), "Response test")
+
+
+class RepliesPageTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("u", password="p"); self.client.force_login(self.user)
+        self.lead = Lead.objects.create(name="Roof Co", email="info@roofco.com", status="interested")
+        Message.objects.create(lead=self.lead, direction="out", kind="initial", status="sent", subject="quick question", body="our email", sent_at=timezone.now() - timedelta(days=1))
+        self.inbound = Message.objects.create(lead=self.lead, direction="in", kind="inbound", status="received", subject="Re: quick question",
+                                              body="Yes, call me tomorrow", classification="interested", summary="wants a call", received_at=timezone.now())
+        self.answer = Message.objects.create(lead=self.lead, direction="out", kind="reply", status="draft", subject="Re: quick question", body="Great")
+        other = Lead.objects.create(name="Nope Ltd", email="a@nope.com", status="not_interested")
+        Message.objects.create(lead=other, direction="in", kind="inbound", status="received", subject="re", body="No thanks", classification="not_interested", received_at=timezone.now())
+
+    def test_page_shows_replies_with_label_summary_and_drafted_answer(self):
+        page = self.client.get(reverse("replies"))
+        for text in ("Roof Co", "Yes, call me tomorrow", "wants a call", "Answer drafted: approve it", "our email", "Nope Ltd"):
+            self.assertContains(page, text)
+        self.assertContains(page, "Interested (1)")
+        only = self.client.get(reverse("replies") + "?tab=not_interested")
+        self.assertContains(only, "Nope Ltd"); self.assertNotContains(only, "Roof Co")
+        self.assertContains(self.client.get(reverse("dashboard")), 'Replies <span class="badge">1</span>')
+
+    def test_changing_the_label_updates_the_lead_and_an_opt_out_is_honoured(self):
+        self.client.post(reverse("reply_reclassify", args=[self.inbound.pk]), {"category": "not_now"})
+        self.inbound.refresh_from_db(); self.lead.refresh_from_db()
+        self.assertEqual((self.inbound.classification, self.lead.status), ("not_now", "replied"))
+        self.client.post(reverse("reply_reclassify", args=[self.inbound.pk]), {"category": "unsubscribe"})
+        self.lead.refresh_from_db(); self.answer.refresh_from_db()
+        self.assertEqual(self.lead.status, "unsubscribed"); self.assertEqual(self.answer.status, "rejected")
+        self.assertTrue(Suppression.objects.filter(email="info@roofco.com").exists())
+
+    def test_call_booked_from_the_replies_page(self):
+        self.client.post(reverse("lead_action", args=[self.lead.pk]), {"action": "call_booked", "next": "replies"})
+        self.lead.refresh_from_db(); self.assertIsNotNone(self.lead.call_booked_at)
+
+
+class BounceDiagnosticsTests(TestCase):
+    def setUp(self):
+        self.a, self.uk, self.us, self.ca = make_campaigns()
+
+    def test_bounce_reasons_are_told_apart(self):
+        self.assertEqual(inbox.bounce_kind("Address not found. The response was: 550 5.1.1 The email account does not exist")[0], "address")
+        self.assertEqual(inbox.bounce_kind("DNS Error: NXDOMAIN Domain name not found")[0], "address")
+        self.assertEqual(inbox.bounce_kind("Message blocked. Your message appears suspicious. The response was: Message rejected")[0], "blocked")
+        self.assertEqual(inbox.bounce_kind("552 5.2.2 mailbox full")[0], "full")
+        self.assertEqual(inbox.bounce_kind("something odd")[0], "other")
+
+    def emailed(self, n, bounced_reason=None, bounced=0, prefix="x"):
+        for i in range(n):
+            bad = i < bounced
+            lead = Lead.objects.create(name=f"{prefix}{i}", email=f"{prefix}{i}@d{prefix}{i}.com", campaign=self.a, market=self.us, pitch="website",
+                                       status="bounced" if bad else "contacted")
+            Message.objects.create(lead=lead, direction="out", kind="initial", status="sent", subject="s", body="b", sent_at=timezone.now())
+            if bad:
+                Suppression.objects.create(email=lead.email, reason=bounced_reason)
+
+    def test_pause_message_says_why_and_resuming_starts_a_fresh_count(self):
+        self.emailed(34, "bounced (address): 550 5.1.1 no such user", bounced=14)
+        self.assertEqual(camp.health_check(), 1)
+        self.a.refresh_from_db()
+        self.assertIn("14 address", self.a.paused_reason); self.assertIn("bounce_report", self.a.paused_reason)
+        user = User.objects.create_user("u", password="p"); self.client.force_login(user)
+        self.client.post(reverse("campaign_toggle", args=[self.a.pk]))
+        self.a.refresh_from_db(); self.assertFalse(self.a.paused); self.assertIsNotNone(self.a.health_from)
+        self.assertEqual(camp.bounce_rate(self.a), (0, 0))
+        self.assertEqual(camp.health_check(), 0)            # the old bounces no longer re-pause it at once
+        self.emailed(35, "bounced (address): x", bounced=3, prefix="n")  # 3 of 35 = 8.6%: new emails are judged on their own
+        self.assertEqual(camp.health_check(), 1)
+
+    def test_bounce_is_recorded_with_its_reason(self):
+        lead = Lead.objects.create(name="Gone", email="info@gone.com", campaign=self.a, market=self.us, status="contacted")
+        inbox.handle_bounce("Address not found. Your message wasn't delivered to info@gone.com. The response was: 550 5.1.1 user unknown")
+        self.assertIn("bounced (address)", Suppression.objects.get(email="info@gone.com").reason)
+
+    def test_bounce_report_command_runs(self):
+        from django.core.management import call_command
+        from io import StringIO
+        self.emailed(3, "bounced (address): 550 5.1.1", bounced=1)
+        out = StringIO()
+        with mock.patch("agent.services.research.has_mx", return_value=False):
+            call_command("bounce_report", stdout=out)
+        self.assertIn("x0@dx0.com", out.getvalue()); self.assertIn("NO MAIL SERVER", out.getvalue())
+
+
+class BounceBackfillTests(TestCase):
+    def test_old_unexplained_bounces_get_their_real_reason_from_the_inbox(self):
+        Suppression.objects.create(email="info@gone.com", reason="bounced")
+        notice = (b"From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\nSubject: Delivery Status Notification\r\n\r\n"
+                  b"Address not found. Your message wasn't delivered to info@gone.com. The response was: 550 5.1.1 user unknown\r\n")
+        imap = mock.MagicMock()
+        imap.search.return_value = ("OK", [b"1"]); imap.fetch.return_value = ("OK", [(b"1", notice)])
+        with mock.patch("agent.services.inbox.imaplib.IMAP4_SSL", return_value=imap), \
+                override_settings(GMAIL_ADDRESS="me@gmail.com", GMAIL_APP_PASSWORD="x", EXTRA_GMAIL_ACCOUNTS=[]):
+            self.assertEqual(inbox.backfill_bounce_reasons(), 1)
+        self.assertIn("bounced (address)", Suppression.objects.get().reason)
+        imap.fetch.assert_called_with(b"1", "(BODY.PEEK[])")   # read-only: never marks mail as read
+
+
+@override_settings(**GMAIL, EXTRA_GMAIL_ACCOUNTS=[], INBOX_SAFE_CAP=15, CAMPAIGN_WARMUP_START=5, CAMPAIGN_WARMUP_STEP=2,
+                   BLOCK_REST_AFTER=3, BLOCK_REST_HOURS=72)
+class GentleSendingTests(TestCase):
+    def setUp(self):
+        self.config = AgentConfig.get()
+        self.campaign = Campaign.objects.create(key="Z", name="Z", inbox="me@gmail.com", daily_cap=35, active=True, paused=False)
+        self.market = Market.objects.get_or_create(name="United States", defaults=dict(calling_code="1", timezone="America/New_York", cities="Austin, United States"))[0]
+
+    def _blocked(self, n, sender="me@gmail.com"):
+        for i in range(n):
+            lead = Lead.objects.create(name=f"B{i}", email=f"b{i}@x{i}.com", market=self.market, campaign=self.campaign,
+                                       status=Lead.Status.BOUNCED)
+            Message.objects.create(lead=lead, direction=Message.Direction.OUT, status=Message.Status.SENT,
+                                   kind=Message.Kind.INITIAL, sender=sender, subject="s", body="b", sent_at=timezone.now())
+            Suppression.objects.create(email=lead.email, reason="bounced (blocked): x")
+
+    def test_fresh_inbox_starts_small_and_never_passes_the_safe_ceiling(self):
+        self.assertEqual(mailer.campaign_limit("me@gmail.com", self.config, self.campaign), 5)
+        lead = Lead.objects.create(name="Old", email="o@o.com", market=self.market, campaign=self.campaign)
+        Message.objects.create(lead=lead, direction=Message.Direction.OUT, status=Message.Status.SENT, kind=Message.Kind.INITIAL,
+                               sender="me@gmail.com", subject="s", body="b", sent_at=timezone.now() - timedelta(days=60))
+        self.assertEqual(mailer.campaign_limit("me@gmail.com", self.config, self.campaign), 15)   # not 35
+
+    def test_an_inbox_gmail_keeps_blocking_rests_then_restarts_small(self):
+        self._blocked(3)
+        self.assertTrue(mailer.inbox_resting("me@gmail.com"))
+        self.assertEqual(mailer.campaign_limit("me@gmail.com", self.config, self.campaign), 0)
+        Suppression.objects.update(created_at=timezone.now() - timedelta(days=5))
+        Message.objects.update(sent_at=timezone.now() - timedelta(days=60))
+        self.assertFalse(mailer.inbox_resting("me@gmail.com"))
+        self.assertEqual(mailer.campaign_limit("me@gmail.com", self.config, self.campaign), 15)  # 5 + 2*5 -> capped at 15
+
+    def test_blocks_from_another_inbox_do_not_rest_this_one(self):
+        self._blocked(3, sender="other@gmail.com")
+        self.assertFalse(mailer.inbox_resting("me@gmail.com"))
+
+    def test_gmail_blocks_do_not_pause_the_whole_campaign(self):
+        self._blocked(3)
+        for i in range(40):
+            lead = Lead.objects.create(name=f"G{i}", email=f"g{i}@y{i}.com", market=self.market, campaign=self.campaign)
+            Message.objects.create(lead=lead, direction=Message.Direction.OUT, status=Message.Status.SENT, kind=Message.Kind.INITIAL,
+                                   sender="me@gmail.com", subject="s", body="b", sent_at=timezone.now())
+        from agent.services import campaigns as campaigns_service
+        self.assertEqual(campaigns_service.health_check(), 0)
+
+    def test_bounce_notes_keep_the_full_code_and_their_own_policy_blocks_are_separate(self):
+        kind, note = inbox.bounce_kind("Message rejected. For more information, go to https://support.google.com/mail/?p=BlockedSender "
+                                       "The response was: 550 5.7.1 Our system has detected unsolicited mail")
+        self.assertEqual(kind, "blocked")
+        self.assertIn("550 5.7.1", note); self.assertIn("p=BlockedSender", note)
+        self.assertEqual(inbox.bounce_kind("** Message blocked ** Your message to a@b.com has been blocked.")[0], "refused")
+
+
+class RefusedVsBlockedTests(TestCase):
+    def test_a_google_message_rejected_notice_is_a_block_even_if_it_says_has_been_blocked_elsewhere(self):
+        text = ("Message rejected. For more information, go to https://support.google.com/mail/answer/69585 "
+                "Your message to a@b.com has been blocked because of the sending account's reputation.")
+        self.assertEqual(inbox.bounce_kind(text)[0], "blocked")
+
+    def test_old_wrong_refused_labels_get_corrected_from_the_inbox(self):
+        Suppression.objects.create(email="info@gone.com", reason="bounced (refused): [code: none] Message rejected.")
+        notice = (b"From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\nSubject: Delivery Status Notification\r\n\r\n"
+                  b"Message rejected. For more information, go to https://support.google.com/mail/answer/69585 "
+                  b"Your message to info@gone.com was not delivered.\r\n")
+        imap = mock.MagicMock()
+        imap.search.return_value = ("OK", [b"1"]); imap.fetch.return_value = ("OK", [(b"1", notice)])
+        with mock.patch("agent.services.inbox.imaplib.IMAP4_SSL", return_value=imap), \
+                override_settings(GMAIL_ADDRESS="me@gmail.com", GMAIL_APP_PASSWORD="x", EXTRA_GMAIL_ACCOUNTS=[]):
+            inbox.backfill_bounce_reasons()
+        self.assertIn("bounced (blocked)", Suppression.objects.get().reason)
+
+
+class GoogleOutboundRejectTests(TestCase):
+    def test_gmail_refusing_to_send_is_our_reputation_even_if_the_notice_has_the_blocked_header(self):
+        text = ("** Message blocked ** Your message to a@yahoo.com has been blocked. See technical details below for more information. "
+                "The response was: Message rejected. For more information, go to https://support.google.com/mail/answer/69585")
+        self.assertEqual(inbox.bounce_kind(text)[0], "blocked")
+        recipient = "** Message blocked ** Your message to a@b.com has been blocked. The response was: 550 5.4.1 Recipient address rejected: Access denied"
+        self.assertEqual(inbox.bounce_kind(recipient)[0], "refused")
+
+
+@override_settings(LLM_BACKEND="openai", LLM_PROVIDER="gemini", LLM_API_KEY="k", LLM_MODEL="big-model", LLM_CHEAP_MODEL="small-model",
+                   LLM_BASE_URL="")
+class OtherProviderTests(TestCase):
+    def _resp(self, status=200, payload=None, headers=None):
+        r = mock.MagicMock(); r.status_code = status; r.headers = headers or {}
+        r.json.return_value = payload or {}; r.text = "body"
+        return r
+
+    def test_asks_the_provider_and_reads_the_json_without_any_claude_login(self):
+        ok = self._resp(payload={"choices": [{"message": {"content": '```json\n{"ok": true}\n```'}}]})
+        with mock.patch("requests.post", return_value=ok) as post:
+            self.assertEqual(llm.ask_json("hi"), {"ok": True})
+        url = post.call_args.args[0]
+        self.assertIn("generativelanguage.googleapis.com", url)
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "big-model")
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer k")
+
+    def test_cheap_work_uses_the_cheap_model_and_claude_names_are_ignored(self):
+        self.assertEqual(llm.cheap(), "small-model")
+        ok = self._resp(payload={"choices": [{"message": {"content": "{}"}}]})
+        with mock.patch("requests.post", return_value=ok) as post:
+            llm.ask("x", "haiku")
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "big-model")   # 'haiku' means nothing to Gemini
+        with mock.patch("requests.post", return_value=ok) as post:
+            llm.ask("x", llm.cheap())
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "small-model")
+
+    def test_rate_limit_pauses_ai_work_instead_of_failing(self):
+        with mock.patch("requests.post", return_value=self._resp(429, headers={"Retry-After": "120"})):
+            with self.assertRaises(llm.LLMLimit) as ctx:
+                llm.ask("x")
+        self.assertIsNotNone(ctx.exception.resets_at)
+
+    def test_a_bad_key_and_missing_settings_give_plain_messages(self):
+        with mock.patch("requests.post", return_value=self._resp(401)):
+            with self.assertRaisesMessage(llm.LLMError, "LLM_API_KEY"):
+                llm.ask("x")
+        with override_settings(LLM_API_KEY=""), self.assertRaisesMessage(llm.LLMError, "LLM_API_KEY"):
+            llm.ask("x")
+        with override_settings(LLM_MODEL=""), self.assertRaisesMessage(llm.LLMError, "LLM_MODEL"):
+            llm.ask("x")
+
+    def test_a_server_hiccup_is_retried_once(self):
+        ok = self._resp(payload={"choices": [{"message": {"content": "fine"}}]})
+        with mock.patch("requests.post", side_effect=[self._resp(503), ok]):
+            self.assertEqual(llm.ask("x"), "fine")

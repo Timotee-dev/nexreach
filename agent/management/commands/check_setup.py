@@ -8,7 +8,7 @@ from agent.services import llm
 
 
 class Command(BaseCommand):
-    help = "Check that Claude Code and Gmail are set up correctly. Sends nothing."
+    help = "Check that the AI (Claude or another provider) and Gmail are set up correctly. Sends nothing."
 
     def ok(self, text):
         self.stdout.write(self.style.SUCCESS(f"  OK   {text}"))
@@ -17,10 +17,10 @@ class Command(BaseCommand):
         self.stdout.write(self.style.ERROR(f"  FAIL {text}"))
 
     def handle(self, *args, **options):
-        self.stdout.write("Claude:")
+        self.stdout.write(f"AI ({settings.LLM_BACKEND}{' / ' + settings.LLM_PROVIDER if settings.LLM_PROVIDER else ''}):")
         try:
             reply = llm.ask_json('Return {"ok": true}')
-            self.ok(f"Claude answered ({reply})") if reply.get("ok") else self.bad(f"Unexpected reply: {reply}")
+            self.ok(f"the AI answered ({reply})") if reply.get("ok") else self.bad(f"Unexpected reply: {reply}")
         except Exception as exc:
             self.bad(str(exc))
 

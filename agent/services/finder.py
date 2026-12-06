@@ -22,8 +22,14 @@ def cycle(config: AgentConfig | None = None) -> dict:
     config = config or AgentConfig.get()
     if not config.agent_enabled:
         return {"paused": True}
+    from . import mailer
     today = research.emails_found_today()
-    if today >= config.daily_email_target:
+    if mailer.campaign_mode():
+        from . import campaigns
+        if campaigns.next_to_search(exclude_busy=False) is None and not Lead.objects.filter(
+                status=Lead.Status.NEW, kind="business", contacts_checked_at__isnull=True).filter(config.focus_filter()).exists():
+            return {"idle": True, "emails_today": today}
+    elif today >= config.daily_email_target:
         return {"idle": True, "emails_today": today}
     unscanned = (
         Lead.objects.filter(status=Lead.Status.NEW, kind="business", contacts_checked_at__isnull=True)

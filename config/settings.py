@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -30,7 +31,8 @@ SECRET_KEY = os.getenv('SECRET_KEY', 'dev-only-change-me')
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'True') == 'True'
 
-ALLOWED_HOSTS = ['127.0.0.1', 'localhost', 'testserver']
+ALLOWED_HOSTS = ['127.0.0.1', 'localhost', 'testserver'] + [h.strip() for h in os.getenv('ALLOWED_HOSTS', '').split(',') if h.strip()]
+CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.getenv('CSRF_TRUSTED_ORIGINS', '').split(',') if o.strip()]
 
 
 # Application definition
@@ -47,6 +49,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    *(["whitenoise.middleware.WhiteNoiseMiddleware"] if importlib.util.find_spec("whitenoise") else []),
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -87,6 +90,10 @@ DATABASES = {
         "OPTIONS": {"timeout": 30},
     }
 }
+# On a server: DATABASE_URL=postgres://... (needs dj-database-url and psycopg, see requirements-server.txt)
+if os.getenv('DATABASE_URL'):
+    import dj_database_url
+    DATABASES = {"default": dj_database_url.parse(os.environ['DATABASE_URL'], conn_max_age=60)}
 
 
 # Password validation
@@ -124,6 +131,12 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = "static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
+if not DEBUG:
+    # Behind a host's HTTPS proxy (Render, Railway...): keep logins and cookies safe.
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 
 # Email
@@ -149,6 +162,12 @@ EXTRA_GMAIL_ACCOUNTS = [
 ]
 WARMUP_START = int(os.getenv('WARMUP_START', '10'))       # a new inbox's first-day limit
 WARMUP_STEP = int(os.getenv('WARMUP_STEP', '3'))          # extra emails allowed per day after that
+# Campaign inboxes (the main one too) send gently so Gmail keeps trusting them.
+INBOX_SAFE_CAP = int(os.getenv('INBOX_SAFE_CAP', '15'))                 # most cold emails per inbox per day
+CAMPAIGN_WARMUP_START = int(os.getenv('CAMPAIGN_WARMUP_START', '5'))    # first day (or first day after a block)
+CAMPAIGN_WARMUP_STEP = int(os.getenv('CAMPAIGN_WARMUP_STEP', '2'))      # extra per day after that
+BLOCK_REST_AFTER = int(os.getenv('BLOCK_REST_AFTER', '3'))              # Gmail "blocked" bounces that make an inbox rest
+BLOCK_REST_HOURS = int(os.getenv('BLOCK_REST_HOURS', '72'))             # how long it rests
 SMTP_HOST = os.getenv('SMTP_HOST', 'smtp.gmail.com')
 SMTP_PORT = int(os.getenv('SMTP_PORT', '465'))
 IMAP_HOST = os.getenv('IMAP_HOST', 'imap.gmail.com')
@@ -156,7 +175,12 @@ IMAP_HOST = os.getenv('IMAP_HOST', 'imap.gmail.com')
 # 'claude_cli' uses your Claude Code subscription (claude -p). 'api' uses ANTHROPIC_API_KEY.
 LLM_BACKEND = os.getenv('LLM_BACKEND', 'claude_cli')
 CLAUDE_BIN = os.getenv('CLAUDE_BIN', 'claude')
-LLM_MODEL = os.getenv('LLM_MODEL', '')  # optional, e.g. claude-sonnet-5-5
+LLM_MODEL = os.getenv('LLM_MODEL', '')  # optional for Claude (e.g. claude-sonnet-5-5); required for LLM_BACKEND=openai
+# For LLM_BACKEND=openai (Gemini, Groq, OpenAI, Ollama...): no Claude needed, so it can run on a server by itself.
+LLM_PROVIDER = os.getenv('LLM_PROVIDER', '').lower()      # gemini | groq | openai | ollama
+LLM_BASE_URL = os.getenv('LLM_BASE_URL', '')              # only if your provider isn't one of the above
+LLM_API_KEY = os.getenv('LLM_API_KEY', '')
+LLM_CHEAP_MODEL = os.getenv('LLM_CHEAP_MODEL', '')        # smaller/cheaper model for sorting work (optional)
 # Cheaper model for sorting leads, gigs and replies (saves your weekly Claude limit). Emails still use LLM_MODEL.
 RESEARCH_MODEL = os.getenv('RESEARCH_MODEL', 'haiku')
 # Send Claude a short instruction instead of Claude Code's full one (uses much less of your limit).
@@ -173,6 +197,8 @@ LOGO_FILE = os.getenv('LOGO_FILE', 'agent/logo.svg')
 FOURSQUARE_API_KEY = os.getenv('FOURSQUARE_API_KEY', '')
 TESTING = 'test' in sys.argv[1:2]
 if TESTING:
+    INBOX_SAFE_CAP = 1000
+    CAMPAIGN_WARMUP_START = 1000
     FOURSQUARE_API_KEY = ''  # tests never touch your real key or use up your free searches
     EXTRA_GMAIL_ACCOUNTS = []  # ...or log in to your real extra inboxes
 FOURSQUARE_API_VERSION = os.getenv('FOURSQUARE_API_VERSION', '2025-06-17')

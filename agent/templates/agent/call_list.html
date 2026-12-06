@@ -3,6 +3,7 @@
 {% block content %}
 <div class="head"><div><h1>Direct messages</h1><div class="sub">Good-fit businesses with no email, easiest to reach first. Each has a message written for it. <b>WhatsApp</b> opens the chat with the message typed; <b>Instagram</b>, <b>Facebook</b> and <b>LinkedIn</b> copy the message and open their account — just paste and send. Then click <b>Mark as sent</b>.</div></div></div>
 
+<div class="row" style="margin:-6px 0 14px"><a class="btn sm primary" href="{% url 'call_list' %}">Direct messages</a><a class="btn sm" href="{% url 'response_test' %}">Response test{% if test_waiting %} ({{ test_waiting }}){% endif %}</a></div>
 <div class="row small" style="margin:-6px 0 16px;gap:16px">
   <span><b>{{ counts.whatsapp }}</b> <span class="muted">confirmed WhatsApp</span></span>
   <span><b>{{ counts.social }}</b> <span class="muted">with social accounts</span></span>
