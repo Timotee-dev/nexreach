@@ -2142,6 +2142,23 @@ class MultiInboxCampaignTests(TestCase):
             out.append(Message.objects.create(lead=lead, direction="out", kind=kind, status="approved", subject="s", body="b"))
         return out
 
+    def test_an_inbox_waits_its_gap_between_cold_emails(self):
+        self.cfg.send_gap_minutes = 10; self.cfg.save()
+        sent = Lead.objects.create(name="Prev", email="prev@biz.com", campaign=self.a, market=self.uk)
+        Message.objects.create(lead=sent, direction="out", kind="initial", status="sent", sender="two@gmail.com", subject="s",
+                               body="b", sent_at=timezone.now() - timedelta(minutes=4))
+        Message.objects.create(lead=sent, direction="out", kind="initial", status="sent", sender="three@gmail.com", subject="s",
+                               body="b", sent_at=timezone.now() - timedelta(minutes=12))
+        Message.objects.create(lead=sent, direction="out", kind="initial", status="sent", sender="one@gmail.com", subject="s",
+                               body="b", sent_at=timezone.now() - timedelta(minutes=1))
+        plan = mailer.plan_campaign(self.a, self.ready(10), self.conns, self.cfg)
+        self.assertEqual([inbox for _, inbox in plan], ["three@gmail.com"])   # only the inbox that has rested; one email each
+
+    def test_with_no_gap_the_old_per_tick_limit_applies(self):
+        self.cfg.send_gap_minutes = 0; self.cfg.save()
+        plan = mailer.plan_campaign(self.a, self.ready(3), self.conns, self.cfg)
+        self.assertEqual(len(plan), 3)
+
     def test_cap_grows_with_each_inbox_and_new_inboxes_warm_up(self):
         # one@ is the main inbox (no warm-up); two@ and three@ are brand new: 10 each on day one
         self.assertEqual(mailer.campaign_cap(self.a, self.cfg), 35 + 10 + 10)
@@ -2806,7 +2823,7 @@ class AiSettingsPageTests(TestCase):
         from agent.forms import ConfigForm
         base = {f: (getattr(AgentConfig.get(), f) if not isinstance(getattr(AgentConfig.get(), f), bool) else getattr(AgentConfig.get(), f))
                 for f in ConfigForm().fields}
-        base = {k: ("on" if v is True else ("" if v in (None, False) else v)) for k, v in base.items()}
+        base = {k: ("on" if v is True else ("" if (v is None or v is False) else v)) for k, v in base.items()}
         base.update(extra)
         return base
 

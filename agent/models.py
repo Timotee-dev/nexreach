@@ -240,6 +240,7 @@ class AgentConfig(models.Model):
     # Limits
     daily_send_limit = models.PositiveIntegerField(default=20, help_text="Cold emails per day PER INBOX. With 3 inboxes, 25 here means up to 75 a day.")
     sends_per_tick = models.PositiveIntegerField(default=5)
+    send_gap_minutes = models.PositiveIntegerField(default=10, help_text="Minutes an inbox waits between two cold emails, so sending looks human instead of a burst. 0 = no gap (uses 'Sends per tick').")
     research_per_tick = models.PositiveIntegerField(default=16, help_text="Businesses researched per check-in (8 per Claude call).")
     drafts_per_tick = models.PositiveIntegerField(default=5)
     min_fit_score = models.PositiveIntegerField(default=60)
@@ -343,7 +344,8 @@ class AgentConfig(models.Model):
 
     @classmethod
     def get(cls):
-        obj, _ = cls.objects.get_or_create(pk=1)
+        from django.conf import settings
+        obj, _ = cls.objects.get_or_create(pk=1, defaults={"send_gap_minutes": 0 if settings.TESTING else 10})
         return obj
 
     @property

@@ -336,7 +336,7 @@ def settings_view(request):
                           "gig_max_age_days", "gig_check_minutes"]),
         ("Sending & compliance", ["postal_address", "send_hour_start", "send_hour_end", "send_weekdays_only",
                                   "home_timezone"]),
-        ("Limits", ["daily_send_limit", "sends_per_tick", "research_per_tick", "drafts_per_tick",
+        ("Limits", ["daily_send_limit", "send_gap_minutes", "sends_per_tick", "research_per_tick", "drafts_per_tick",
                     "min_fit_score", "followup_days", "max_followups", "min_new_leads"]),
         ("AI (writes and researches)", ["ai_provider", "ai_model", "ai_cheap_model", "ai_api_key"]),
         ("Old general campaign", ["legacy_sending"]),

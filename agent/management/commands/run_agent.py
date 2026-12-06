@@ -12,7 +12,7 @@ from agent.services.loop import tick
 
 
 class Command(BaseCommand):
-    help = ("Run the NexReach agent: Claude check-ins every AGENT_INTERVAL_MINUTES (default 15), plus a fast "
+    help = ("Run the NexReach agent: Claude check-ins every AGENT_INTERVAL_MINUTES (default 5), plus a fast "
             "email finder in the background every minute.")
 
     def add_arguments(self, parser):

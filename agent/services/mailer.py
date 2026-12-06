@@ -248,6 +248,21 @@ def _sent_today_q(**filters):
                                   sent_at__gte=_day_start(), **filters)
 
 
+def gap_ok(address: str, config: AgentConfig) -> bool:
+    """Has this inbox waited long enough since its last cold email? (Replies don't count.)"""
+    gap = config.send_gap_minutes
+    if not gap:
+        return True
+    qs = Message.objects.filter(direction=Message.Direction.OUT, status=Message.Status.SENT).exclude(kind=Message.Kind.REPLY)
+    qs = qs.filter(sender__in=["", address]) if address.lower() == settings.GMAIL_ADDRESS.lower() else qs.filter(sender__iexact=address)
+    last = qs.order_by("-sent_at").values_list("sent_at", flat=True).first()
+    return last is None or timezone.now() - last >= timedelta(minutes=gap)
+
+
+def per_tick_limit(config: AgentConfig) -> int:
+    return 1 if config.send_gap_minutes else config.sends_per_tick
+
+
 def plan_campaign(campaign, ready, connections, config: AgentConfig) -> list[tuple]:
     """Pick which of a campaign's due emails go out now and from which inbox: [(message, inbox)].
     Follow-ups first and from the inbox that wrote first; new emails go to the inbox with most room.
@@ -286,7 +301,7 @@ def plan_campaign(campaign, ready, connections, config: AgentConfig) -> list[tup
         owner = thread_sender(m.lead)
         owner = next((a for a in inboxes if a.lower() == owner.lower()), "") if owner else ""
         choices = [owner] if owner else sorted(inboxes, key=lambda a: -(room[a] - per_tick[a]))
-        target = next((a for a in choices if room[a] - per_tick[a] > 0 and per_tick[a] < config.sends_per_tick), None)
+        target = next((a for a in choices if room[a] - per_tick[a] > 0 and per_tick[a] < per_tick_limit(config) and gap_ok(a, config)), None)
         if target is None:
             continue
         chosen.append((m, target))
@@ -375,7 +390,7 @@ def send_approved(config: AgentConfig | None = None) -> int:
                 plan[owner or main].append(message)
                 continue
             choices = [owner] if owner else sorted(plan, key=lambda a: -(room[a] - per_tick[a]))
-            target = next((a for a in choices if per_tick[a] < room[a] and per_tick[a] < config.sends_per_tick), None)
+            target = next((a for a in choices if per_tick[a] < room[a] and per_tick[a] < per_tick_limit(config) and gap_ok(a, config)), None)
             if target is None:
                 limit_hit = limit_hit or all(per_tick[a] >= room[a] for a in plan)
                 continue

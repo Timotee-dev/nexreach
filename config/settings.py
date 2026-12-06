@@ -187,7 +187,7 @@ RESEARCH_MODEL = os.getenv('RESEARCH_MODEL', 'haiku')
 CLAUDE_LEAN = os.getenv('CLAUDE_LEAN', '1') != '0'
 LLM_TIMEOUT_SECONDS = int(os.getenv('LLM_TIMEOUT_SECONDS', '240'))
 
-AGENT_INTERVAL_MINUTES = int(os.getenv('AGENT_INTERVAL_MINUTES', '15'))
+AGENT_INTERVAL_MINUTES = int(os.getenv('AGENT_INTERVAL_MINUTES', '5'))  # check-ins; emails still wait the 'send gap' per inbox
 HTTP_USER_AGENT = os.getenv('HTTP_USER_AGENT', f'NexReach/1.0 (+{GMAIL_ADDRESS or "contact via site"})')
 
 # Your logo (sidebar + browser tab). Put your file in agent/static/agent/ and set LOGO_FILE=agent/yourfile.png in .env
