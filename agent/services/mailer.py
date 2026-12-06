@@ -313,6 +313,26 @@ def plan_campaign(campaign, ready, connections, config: AgentConfig) -> list[tup
     return chosen
 
 
+def _drop_bad_address(message: Message) -> bool:
+    """Don't send to an address that can't work: stop it here instead of bouncing and hurting the inbox."""
+    from ..models import Suppression
+    from . import research
+    lead = message.lead
+    problem = research.address_problem(lead.email)
+    if not problem:
+        return False
+    message.status = Message.Status.FAILED
+    message.error = f"Not sent: {problem}."
+    message.save(update_fields=["status", "error"])
+    if lead.email:
+        Suppression.objects.get_or_create(email=lead.email.lower(), defaults={"reason": f"not sent: {problem}"[:200]})
+    if lead.status in (Lead.Status.NEW, Lead.Status.QUALIFIED, Lead.Status.DRAFTED):
+        lead.status = Lead.Status.NO_EMAIL
+        lead.save(update_fields=["status", "updated_at"])
+    log(f"Skipped {lead.name}: {problem}. Not emailed.", "warning", lead=lead)
+    return True
+
+
 def send_approved(config: AgentConfig | None = None) -> int:
     """Send approved emails. Cold emails go out only during each business's own working hours,
     within the daily limit; replies to people who wrote back go out straight away."""
@@ -330,6 +350,8 @@ def send_approved(config: AgentConfig | None = None) -> int:
         if reason == "postal_address":
             _log_once("Cold emails to some countries are on hold: add your postal address in Settings (required by law).")
         elif not reason:
+            if message.kind != Message.Kind.REPLY and _drop_bad_address(message):
+                continue
             ready.append(message)
     if not ready:
         return 0

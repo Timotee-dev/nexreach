@@ -164,6 +164,29 @@ def usable_email(email: str) -> bool:
     return has_mx(email.rsplit("@", 1)[-1].lower())
 
 
+# Words in a recorded bounce that mean the whole domain can't take mail, not just that one mailbox.
+DOMAIN_FAILURE_HINTS = ("did not accept our requests to connect", "badrcptdomain", "nxdomain", "domain name not found",
+                        "remote server is misconfigured", "couldn't be delivered to")
+
+
+def address_problem(email: str) -> str:
+    """Why we should NOT email this address ('' if it looks fine). Run again right before sending,
+    because addresses found weeks ago, or from listings, can be junk or have died since."""
+    email = (email or "").strip()
+    if not email or not EMAIL_RE.fullmatch(email) or any(bad in email.lower() for bad in BAD_EMAIL_PARTS):
+        return "it isn't a usable email address"
+    domain = email.rsplit("@", 1)[-1].lower()
+    if settings.EMAIL_MX_CHECK and not has_mx(domain):
+        return f"{domain} has no mail server"
+    from ..models import Suppression
+    hints = Q()
+    for hint in DOMAIN_FAILURE_HINTS:
+        hints |= Q(reason__icontains=hint)
+    if Suppression.objects.filter(email__iendswith="@" + domain).filter(hints).exists():
+        return f"an earlier email to {domain} could not be delivered"
+    return ""
+
+
 def contact_links(html: str, base_url: str, limit: int = 3) -> list[str]:
     """Contact/about pages linked from the homepage, on the same site."""
     soup = BeautifulSoup(html, "html.parser")

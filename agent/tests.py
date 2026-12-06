@@ -2860,3 +2860,48 @@ class AiSettingsPageTests(TestCase):
         with mock.patch("requests.post", return_value=bad):
             page = self.client.post("/settings/test-ai/", follow=True)
         self.assertContains(page, "refused the key")
+
+
+class BadAddressGuardTests(TestCase):
+    def setUp(self):
+        self.market = Market.objects.get_or_create(name="United States", defaults=dict(calling_code="1", timezone="America/New_York", cities="Austin, United States"))[0]
+
+    def _queued(self, email):
+        lead = Lead.objects.create(name="Biz", email=email, market=self.market, status="drafted")
+        return Message.objects.create(lead=lead, direction="out", kind="initial", status="approved", subject="s", body="b")
+
+    @override_settings(EMAIL_MX_CHECK=True)
+    def test_a_domain_with_no_mail_server_is_caught_before_sending(self):
+        with mock.patch("agent.services.research.has_mx", return_value=False):
+            self.assertIn("no mail server", research.address_problem("hello@centeraesethetic.com"))
+        with mock.patch("agent.services.research.has_mx", return_value=True):
+            self.assertEqual(research.address_problem("info@fine.com"), "")
+
+    def test_junk_and_malformed_addresses_are_refused(self):
+        self.assertTrue(research.address_problem("not-an-email"))
+        self.assertTrue(research.address_problem(""))
+
+    def test_one_failed_domain_blocks_its_other_addresses(self):
+        Suppression.objects.create(email="info@gone.com", reason="bounced (other): [code: none] The recipient server did not accept our requests to connect.")
+        self.assertIn("gone.com", research.address_problem("sales@gone.com"))
+        self.assertEqual(research.address_problem("sales@other.com"), "")
+
+    def test_send_skips_a_bad_address_and_marks_it_instead_of_bouncing(self):
+        Suppression.objects.create(email="info@gone.com", reason="bounced (address): [code: p=BadRcptDomain] DNS Error NXDOMAIN")
+        bad = self._queued("sales@gone.com")
+        good = self._queued("sales@fine.com")
+        self.assertTrue(mailer._drop_bad_address(bad))
+        self.assertFalse(mailer._drop_bad_address(good))
+        bad.refresh_from_db(); bad.lead.refresh_from_db(); good.refresh_from_db()
+        self.assertEqual(good.status, "approved")
+        self.assertEqual(bad.status, "failed"); self.assertIn("Not sent", bad.error)
+        self.assertEqual(bad.lead.status, "no_email")
+        self.assertTrue(Suppression.objects.filter(email="sales@gone.com").exists())
+
+    def test_the_send_step_runs_the_guard(self):
+        Suppression.objects.create(email="info@gone.com", reason="bounced (other): The recipient server did not accept our requests to connect")
+        bad = self._queued("sales@gone.com")
+        with mock.patch("agent.services.mailer.cold_hold_reason", return_value=""):
+            self.assertEqual(mailer.send_approved(), 0)     # nothing left to send, no login attempted
+        bad.refresh_from_db()
+        self.assertEqual(bad.status, "failed")
