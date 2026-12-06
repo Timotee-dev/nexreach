@@ -35,7 +35,7 @@ class Command(BaseCommand):
             )
             thread.start()
             self.stdout.write(self.style.SUCCESS(
-                f"Email finder running every {finder_seconds}s (no Claude). Claude check-ins every {minutes} min."
+                f"Email finder running every {finder_seconds}s (no AI). AI check-ins every {minutes} min."
             ))
         try:
             while True:

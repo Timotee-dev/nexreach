@@ -181,6 +181,7 @@ LLM_PROVIDER = os.getenv('LLM_PROVIDER', '').lower()      # gemini | groq | open
 LLM_BASE_URL = os.getenv('LLM_BASE_URL', '')              # only if your provider isn't one of the above
 LLM_API_KEY = os.getenv('LLM_API_KEY', '')
 LLM_CHEAP_MODEL = os.getenv('LLM_CHEAP_MODEL', '')        # smaller/cheaper model for sorting work (optional)
+LLM_MIN_SECONDS = float(os.getenv('LLM_MIN_SECONDS', '4'))  # least seconds between AI requests (free plans allow only a few a minute)
 # Cheaper model for sorting leads, gigs and replies (saves your weekly Claude limit). Emails still use LLM_MODEL.
 RESEARCH_MODEL = os.getenv('RESEARCH_MODEL', 'haiku')
 # Send Claude a short instruction instead of Claude Code's full one (uses much less of your limit).
@@ -198,6 +199,7 @@ FOURSQUARE_API_KEY = os.getenv('FOURSQUARE_API_KEY', '')
 TESTING = 'test' in sys.argv[1:2]
 if TESTING:
     INBOX_SAFE_CAP = 1000
+    LLM_MIN_SECONDS = 0
     # Tests never call your real AI or use its quota, whatever .env says.
     LLM_BACKEND, LLM_PROVIDER, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, LLM_CHEAP_MODEL = 'claude_cli', '', '', '', '', ''
     CAMPAIGN_WARMUP_START = 1000

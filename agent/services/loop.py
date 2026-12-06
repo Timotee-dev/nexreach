@@ -19,7 +19,7 @@ def _step(name, fn):
         config.claude_paused_until = exc.resets_at
         config.save(update_fields=["claude_paused_until"])
         when = timezone.localtime(exc.resets_at).strftime("%a %H:%M") if exc.resets_at else "later"
-        log(f"{name}: Claude usage limit reached. Claude work pauses until {when}; finding emails carries on.", "error")
+        log(f"{name}: the AI hit its usage limit ({str(exc)[:220]}). AI work pauses until {when}; finding emails carries on.", "error")
     except OverpassBusy as exc:
         log(f"{name}: {exc}", "warning")
     except (LLMError, MailConfigError) as exc:

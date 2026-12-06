@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 
 from django.conf import settings
 
@@ -155,6 +157,28 @@ def _active() -> dict:
     return cfg
 
 
+_pace_lock = threading.Lock()
+_last_call = {"at": 0.0}
+
+
+def _pace():
+    """Free AI plans allow only a few requests a minute: leave a short gap between calls (LLM_MIN_SECONDS)."""
+    gap = getattr(settings, "LLM_MIN_SECONDS", 0)
+    if not gap:
+        return
+    with _pace_lock:
+        wait = _last_call["at"] + gap - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_call["at"] = time.monotonic()
+
+
+def _retry_seconds(text: str) -> int:
+    """Providers often say how long to wait ('retry in 34.5s' / retryDelay: '34s'). Otherwise guess 10 minutes."""
+    m = re.search(r"retry in ([\d.]+)\s*s", text or "", re.I) or re.search(r'retryDelay"?\s*:\s*"(\d+)s', text or "", re.I)
+    return int(float(m.group(1))) + 2 if m else 600
+
+
 PROVIDER_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "groq": "https://api.groq.com/openai/v1",
@@ -189,6 +213,7 @@ def _openai(prompt: str, model: str = "") -> str:
     if key:
         headers["Authorization"] = f"Bearer {key}"
     last = ""
+    _pace()
     for attempt in range(2):
         try:
             resp = requests.post(f"{base}/chat/completions", json=body, headers=headers, timeout=settings.LLM_TIMEOUT_SECONDS)
@@ -199,8 +224,8 @@ def _openai(prompt: str, model: str = "") -> str:
             from datetime import timedelta
             from django.utils import timezone
             wait = resp.headers.get("Retry-After", "")
-            seconds = int(wait) if wait.isdigit() else 600
-            raise LLMLimit(f"The AI provider is rate-limiting us: {resp.text[:200]}", timezone.now() + timedelta(seconds=min(seconds, 3600)))
+            seconds = int(wait) if wait.isdigit() else _retry_seconds(resp.text)
+            raise LLMLimit(f"{resp.text[:200].strip()}", timezone.now() + timedelta(seconds=max(30, min(seconds, 3600))))
         if resp.status_code >= 500:
             last = f"HTTP {resp.status_code}: {resp.text[:150]}"
             continue

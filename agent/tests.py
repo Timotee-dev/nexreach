@@ -2905,3 +2905,19 @@ class BadAddressGuardTests(TestCase):
             self.assertEqual(mailer.send_approved(), 0)     # nothing left to send, no login attempted
         bad.refresh_from_db()
         self.assertEqual(bad.status, "failed")
+
+
+class ProviderRateLimitTests(TestCase):
+    def test_the_providers_own_wait_time_is_used_and_its_message_is_kept(self):
+        self.assertEqual(llm._retry_seconds('{"error": {"message": "Quota exceeded. Please retry in 34.5s."}}'), 36)
+        self.assertEqual(llm._retry_seconds('"retryDelay": "17s"'), 19)
+        self.assertEqual(llm._retry_seconds("no hint"), 600)
+
+    @override_settings(LLM_BACKEND="openai", LLM_PROVIDER="gemini", LLM_API_KEY="k", LLM_MODEL="m")
+    def test_limit_message_shows_what_the_provider_said(self):
+        r = mock.MagicMock(); r.status_code = 429; r.headers = {}; r.text = "Quota exceeded for free tier. Please retry in 20s."
+        with mock.patch("requests.post", return_value=r):
+            with self.assertRaises(llm.LLMLimit) as ctx:
+                llm.ask("x")
+        self.assertIn("Quota exceeded", str(ctx.exception))
+        self.assertLess((ctx.exception.resets_at - timezone.now()).total_seconds(), 60)
