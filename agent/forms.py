@@ -15,6 +15,11 @@ class ConfigForm(StyledMixin, forms.ModelForm):
     class Meta:
         model = AgentConfig
         exclude = ["discovery_cursor", "gigs_checked_at", "remotive_checked_at", "gig_source_pauses", "claude_paused_until", "last_weekly_report"]
+        widgets = {"ai_api_key": forms.PasswordInput(render_value=False, attrs={"autocomplete": "off", "placeholder": "paste a new key to replace"})}
+
+    def clean_ai_api_key(self):
+        value = (self.cleaned_data.get("ai_api_key") or "").strip().replace(" ", "")
+        return value or (self.instance.ai_api_key if self.instance else "")  # blank = keep the saved key
 
 
 class LeadForm(StyledMixin, forms.ModelForm):

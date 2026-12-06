@@ -2794,3 +2794,52 @@ class OtherProviderTests(TestCase):
         ok = self._resp(payload={"choices": [{"message": {"content": "fine"}}]})
         with mock.patch("requests.post", side_effect=[self._resp(503), ok]):
             self.assertEqual(llm.ask("x"), "fine")
+
+
+class AiSettingsPageTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        get_user_model().objects.create_user("me", password="pw")
+        self.client.login(username="me", password="pw")
+
+    def _form(self, **extra):
+        from agent.forms import ConfigForm
+        base = {f: (getattr(AgentConfig.get(), f) if not isinstance(getattr(AgentConfig.get(), f), bool) else getattr(AgentConfig.get(), f))
+                for f in ConfigForm().fields}
+        base = {k: ("on" if v is True else ("" if v in (None, False) else v)) for k, v in base.items()}
+        base.update(extra)
+        return base
+
+    def test_choosing_a_provider_on_the_page_switches_the_ai_without_touching_env(self):
+        cfg = AgentConfig.get(); cfg.ai_provider = "gemini"; cfg.ai_model = "m1"; cfg.ai_api_key = "secret-key"; cfg.save()
+        ok = mock.MagicMock(); ok.status_code = 200; ok.headers = {}; ok.text = ""
+        ok.json.return_value = {"choices": [{"message": {"content": '{"ok": true}'}}]}
+        with mock.patch("requests.post", return_value=ok) as post:
+            self.assertEqual(llm.ask_json("hi"), {"ok": True})
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "m1")
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer secret-key")
+
+    def test_the_saved_key_is_never_shown_and_blank_keeps_it(self):
+        cfg = AgentConfig.get(); cfg.ai_api_key = "secret-key"; cfg.ai_provider = "gemini"; cfg.save()
+        page = self.client.get("/settings/")
+        self.assertNotContains(page, "secret-key")
+        self.assertContains(page, "A key is saved")
+        resp = self.client.post("/settings/", self._form(ai_api_key="", ai_model="new-model"))
+        self.assertEqual(resp.status_code, 302)
+        cfg.refresh_from_db()
+        self.assertEqual(cfg.ai_api_key, "secret-key"); self.assertEqual(cfg.ai_model, "new-model")
+        self.client.post("/settings/", self._form(ai_api_key=" new key "))
+        cfg.refresh_from_db()
+        self.assertEqual(cfg.ai_api_key, "newkey")
+
+    def test_test_ai_button_reports_success_and_plain_failures(self):
+        cfg = AgentConfig.get(); cfg.ai_provider = "gemini"; cfg.ai_model = "m"; cfg.ai_api_key = "k"; cfg.save()
+        ok = mock.MagicMock(); ok.status_code = 200; ok.headers = {}; ok.text = ""
+        ok.json.return_value = {"choices": [{"message": {"content": '{"ok": true}'}}]}
+        with mock.patch("requests.post", return_value=ok):
+            page = self.client.post("/settings/test-ai/", follow=True)
+        self.assertContains(page, "The AI answered")
+        bad = mock.MagicMock(); bad.status_code = 401; bad.headers = {}; bad.text = ""
+        with mock.patch("requests.post", return_value=bad):
+            page = self.client.post("/settings/test-ai/", follow=True)
+        self.assertContains(page, "refused the key")

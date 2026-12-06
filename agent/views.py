@@ -338,11 +338,31 @@ def settings_view(request):
                                   "home_timezone"]),
         ("Limits", ["daily_send_limit", "sends_per_tick", "research_per_tick", "drafts_per_tick",
                     "min_fit_score", "followup_days", "max_followups", "min_new_leads"]),
+        ("AI (writes and researches)", ["ai_provider", "ai_model", "ai_cheap_model", "ai_api_key"]),
         ("Old general campaign", ["legacy_sending"]),
         ("Response test", ["response_test_enabled"]),
     ]
     sections = [(title, [form[name] for name in names if name in form.fields]) for title, names in groups]
-    return render(request, "agent/settings.html", {"form": form, "sections": sections, **_nav_counts()})
+    return render(request, "agent/settings.html", {"form": form, "sections": sections, "key_saved": bool(config.ai_api_key),
+                                                   **_nav_counts()})
+
+
+@login_required
+@require_POST
+def test_ai(request):
+    """Ask the chosen AI one tiny question so you know the key and model work."""
+    from .services import llm
+    try:
+        reply = llm.ask_json('Return {"ok": true}')
+        if reply.get("ok"):
+            flash.success(request, "The AI answered. You're good to go.")
+        else:
+            flash.error(request, f"The AI answered, but not as expected: {str(reply)[:150]}")
+    except LLMLimit as exc:
+        flash.error(request, f"The AI is rate-limiting you right now: {str(exc)[:150]}")
+    except LLMError as exc:
+        flash.error(request, f"AI test failed: {str(exc)[:250]}")
+    return redirect("settings")
 
 
 @login_required

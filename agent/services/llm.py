@@ -139,6 +139,22 @@ def _api(prompt: str) -> str:
     return "".join(block.text for block in resp.content if getattr(block, "type", "") == "text")
 
 
+def _active() -> dict:
+    """The AI to use. A provider chosen on the Settings page wins; otherwise .env decides."""
+    cfg = {"backend": settings.LLM_BACKEND, "provider": settings.LLM_PROVIDER, "model": settings.LLM_MODEL,
+           "key": settings.LLM_API_KEY, "cheap": settings.LLM_CHEAP_MODEL, "base": settings.LLM_BASE_URL}
+    try:
+        from ..models import AgentConfig
+        row = AgentConfig.objects.filter(pk=1).first()
+    except Exception:  # database not ready (first run, migrations)
+        row = None
+    if row and row.ai_provider:
+        cfg.update(backend="openai", provider=row.ai_provider, base="",
+                   model=row.ai_model or cfg["model"], key=row.ai_api_key or cfg["key"],
+                   cheap=row.ai_cheap_model or cfg["cheap"])
+    return cfg
+
+
 PROVIDER_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "groq": "https://api.groq.com/openai/v1",
@@ -152,16 +168,17 @@ def _openai(prompt: str, model: str = "") -> str:
     """Any OpenAI-compatible chat service. Same prompts; the reply is parsed by the same JSON reader."""
     import requests
 
-    base = (settings.LLM_BASE_URL or PROVIDER_URLS.get(settings.LLM_PROVIDER, "")).rstrip("/")
+    active = _active()
+    base = (active["base"] or PROVIDER_URLS.get(active["provider"], "")).rstrip("/")
     if not base:
-        raise LLMError("Set LLM_PROVIDER (gemini, groq, openai or ollama) or LLM_BASE_URL in .env.")
-    key = settings.LLM_API_KEY
-    if not key and settings.LLM_PROVIDER != "ollama":
-        raise LLMError("Set LLM_API_KEY in .env for your AI provider.")
+        raise LLMError("Choose an AI provider (gemini, groq, openai or ollama) on the Settings page, or set LLM_PROVIDER in .env.")
+    key = active["key"]
+    if not key and active["provider"] != "ollama":
+        raise LLMError("Add your AI key (LLM_API_KEY) on the Settings page or in .env. It was missing or empty.")
     if not model or model.lower().startswith(CLAUDE_ALIASES):
-        model = settings.LLM_MODEL  # a Claude model name means nothing to another provider
+        model = active["model"]  # a Claude model name means nothing to another provider
     if not model:
-        raise LLMError("Set LLM_MODEL in .env to the model your provider offers.")
+        raise LLMError("Add the AI model name (LLM_MODEL) on the Settings page or in .env.")
     body = {
         "model": model,
         "messages": [{"role": "system", "content": LEAN_SYSTEM}, {"role": "user", "content": clean(prompt)}],
@@ -199,9 +216,10 @@ def _openai(prompt: str, model: str = "") -> str:
 
 
 def ask(prompt: str, model: str = "") -> str:
-    if settings.LLM_BACKEND == "openai":
+    active = _active()
+    if active["backend"] == "openai":
         return _openai(prompt, model)
-    if settings.LLM_BACKEND == "api":
+    if active["backend"] == "api":
         return _api(prompt)
     return _claude_cli(prompt, model)
 
@@ -261,6 +279,7 @@ def ask_json(prompt: str, model: str = "") -> dict:
 
 
 def cheap() -> str:
-    if settings.LLM_BACKEND == "openai":
-        return settings.LLM_CHEAP_MODEL  # '' means use LLM_MODEL
+    active = _active()
+    if active["backend"] == "openai":
+        return active["cheap"]  # '' means use the main model
     return getattr(settings, "RESEARCH_MODEL", "") or ""

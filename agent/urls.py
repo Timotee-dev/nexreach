@@ -21,6 +21,7 @@ urlpatterns = [
     path("gigs/", views.gigs_view, name="gigs"),
     path("markets/", views.markets, name="markets"),
     path("settings/", views.settings_view, name="settings"),
+    path("settings/test-ai/", views.test_ai, name="test_ai"),
     path("activity/", views.activity, name="activity"),
     path("campaigns/", views.campaigns_view, name="campaigns"),
     path("campaigns/<int:pk>/", views.campaign_edit, name="campaign_edit"),

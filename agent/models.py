@@ -202,6 +202,15 @@ class AgentConfig(models.Model):
     last_weekly_report = models.DateTimeField(null=True, blank=True)
     claude_paused_until = models.DateTimeField(null=True, blank=True, help_text="Set automatically when your Claude usage limit is reached; Claude work waits until then.")
 
+    # Which AI writes and researches. Blank = whatever .env says (Claude by default).
+    AI_CHOICES = [("", "Use my .env (Claude by default)"), ("gemini", "Google Gemini"), ("groq", "Groq"),
+                  ("openai", "OpenAI"), ("ollama", "Ollama (on this computer)")]
+    ai_provider = models.CharField("AI provider", max_length=20, blank=True, default="", choices=AI_CHOICES,
+                                   help_text="Pick one to stop using Claude. Then fill the model and key below and press Test AI.")
+    ai_model = models.CharField("AI model name", max_length=100, blank=True, help_text="Copy it from your provider's site, e.g. the name shown in Google AI Studio.")
+    ai_cheap_model = models.CharField("Smaller model for sorting (optional)", max_length=100, blank=True)
+    ai_api_key = models.CharField("AI key", max_length=300, blank=True, help_text="Paste your key here. It is kept on this computer only and never shown again. Leave empty to keep the saved one.")
+
     # Who you are
     sender_name = models.CharField(max_length=100, default="Nexora")
     company_name = models.CharField(max_length=100, default="Nexlab")

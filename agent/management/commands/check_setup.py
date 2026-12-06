@@ -17,7 +17,7 @@ class Command(BaseCommand):
         self.stdout.write(self.style.ERROR(f"  FAIL {text}"))
 
     def handle(self, *args, **options):
-        self.stdout.write(f"AI ({settings.LLM_BACKEND}{' / ' + settings.LLM_PROVIDER if settings.LLM_PROVIDER else ''}):")
+        self.stdout.write(f"AI ({llm._active()['backend']}{' / ' + llm._active()['provider'] if llm._active()['provider'] else ''}):")
         try:
             reply = llm.ask_json('Return {"ok": true}')
             self.ok(f"the AI answered ({reply})") if reply.get("ok") else self.bad(f"Unexpected reply: {reply}")

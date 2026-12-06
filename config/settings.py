@@ -198,6 +198,8 @@ FOURSQUARE_API_KEY = os.getenv('FOURSQUARE_API_KEY', '')
 TESTING = 'test' in sys.argv[1:2]
 if TESTING:
     INBOX_SAFE_CAP = 1000
+    # Tests never call your real AI or use its quota, whatever .env says.
+    LLM_BACKEND, LLM_PROVIDER, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, LLM_CHEAP_MODEL = 'claude_cli', '', '', '', '', ''
     CAMPAIGN_WARMUP_START = 1000
     FOURSQUARE_API_KEY = ''  # tests never touch your real key or use up your free searches
     EXTRA_GMAIL_ACCOUNTS = []  # ...or log in to your real extra inboxes
