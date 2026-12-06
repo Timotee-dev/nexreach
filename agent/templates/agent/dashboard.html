@@ -4,7 +4,7 @@
 <div class="head">
   <div>
     <h1>Overview</h1>
-    <div class="sub">Agent is {% if config.agent_enabled %}<b style="color:var(--good)">on</b>{% else %}<b style="color:var(--warn)">paused</b>{% endif %} · checks in every 15 minutes while <code>run_agent</code> is running</div>
+    <div class="sub">Agent is {% if config.agent_enabled %}<b style="color:var(--good)">on</b>{% else %}<b style="color:var(--warn)">paused</b>{% endif %} · checks in every {{ interval_minutes }} minutes while <code>run_agent</code> is running</div>
   </div>
   <div class="row">
     <a class="btn" href="{% url 'lead_add' %}">+ Add a lead</a>

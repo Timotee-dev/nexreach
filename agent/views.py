@@ -1,3 +1,4 @@
+from django.conf import settings
 import datetime
 
 from django.contrib import messages as flash
@@ -41,6 +42,7 @@ def dashboard(request):
     top = max([n for _, n in funnel] + [1])
     context = {
         "config": config,
+        "interval_minutes": settings.AGENT_INTERVAL_MINUTES,
         "funnel": [(label, n, round(n * 100 / top)) for label, n in funnel],
         "sent_today": sent_today(),
         "send_capacity": mailer.capacity(config),
