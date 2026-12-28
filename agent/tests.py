@@ -1,3 +1,4 @@
+import requests
 """Tests run with Claude, Gmail and the web mocked out: python manage.py test agent"""
 import datetime
 from datetime import timedelta
@@ -10,8 +11,8 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import Activity, AgentConfig, Lead, Message, Suppression
-from .services import discovery, inbox, llm, loop, mailer, research, writer
+from .models import Activity, AgentConfig, EmailCheck, Lead, Message, Suppression
+from .services import discovery, inbox, llm, loop, mailer, research, verifier, writer
 
 GMAIL = dict(GMAIL_ADDRESS="me@gmail.com", GMAIL_APP_PASSWORD="abcd")
 
@@ -2921,3 +2922,116 @@ class ProviderRateLimitTests(TestCase):
                 llm.ask("x")
         self.assertIn("Quota exceeded", str(ctx.exception))
         self.assertLess((ctx.exception.resets_at - timezone.now()).total_seconds(), 60)
+
+
+class PaidVerifierTests(TestCase):
+    def setUp(self):
+        self.market = Market.objects.get_or_create(name="United States", defaults=dict(calling_code="1", timezone="America/New_York", cities="Austin, United States"))[0]
+
+    def _queued(self, email, kind="initial"):
+        lead = Lead.objects.create(name="Biz", email=email, market=self.market, status="drafted")
+        return Message.objects.create(lead=lead, direction="out", kind=kind, status="approved", subject="s", body="b")
+
+    def _resp(self, data):
+        r = mock.MagicMock(); r.json.return_value = data
+        return r
+
+    def test_off_by_default_never_calls_anything(self):
+        with mock.patch("requests.get") as g:
+            self.assertEqual(verifier.problem("a@b.com"), "")
+        g.assert_not_called()
+
+    @override_settings(EMAIL_VERIFIER="millionverifier", EMAIL_VERIFIER_KEY="k")
+    def test_millionverifier_answers_and_is_paid_for_only_once(self):
+        with mock.patch("requests.get", return_value=self._resp({"result": "invalid"})) as g:
+            self.assertIn("does not exist", verifier.problem("dead@b.com"))
+            self.assertIn("does not exist", verifier.problem("dead@b.com"))
+        self.assertEqual(g.call_count, 1)
+        with mock.patch("requests.get", return_value=self._resp({"result": "ok"})):
+            self.assertEqual(verifier.problem("live@b.com"), "")
+
+    @override_settings(EMAIL_VERIFIER="zerobounce", EMAIL_VERIFIER_KEY="k")
+    def test_zerobounce_statuses(self):
+        with mock.patch("requests.get", return_value=self._resp({"status": "do_not_mail", "sub_status": "role_based"})):
+            self.assertTrue(verifier.problem("x@b.com"))
+        with mock.patch("requests.get", return_value=self._resp({"status": "valid"})):
+            self.assertEqual(verifier.problem("y@b.com"), "")
+
+    @override_settings(EMAIL_VERIFIER="millionverifier", EMAIL_VERIFIER_KEY="k")
+    def test_catch_all_is_sent_unless_you_say_skip(self):
+        with mock.patch("requests.get", return_value=self._resp({"result": "catch_all"})):
+            self.assertEqual(verifier.problem("c@b.com"), "")
+            with override_settings(EMAIL_VERIFIER_SKIP_RISKY=True):
+                self.assertTrue(verifier.problem("c@b.com"))
+
+    @override_settings(EMAIL_VERIFIER="millionverifier", EMAIL_VERIFIER_KEY="bad")
+    def test_service_errors_never_block_sending_and_are_not_remembered(self):
+        with mock.patch("requests.get", return_value=self._resp({"error": "Invalid API key"})):
+            self.assertEqual(verifier.problem("a@b.com"), "")
+        with mock.patch("requests.get", side_effect=requests.ConnectionError("down")):
+            self.assertEqual(verifier.problem("a@b.com"), "")
+        self.assertEqual(EmailCheck.objects.count(), 0)
+
+    @override_settings(EMAIL_VERIFIER="millionverifier", EMAIL_VERIFIER_KEY="k")
+    def test_dead_mailbox_is_dropped_before_sending_but_followups_are_not_rechecked(self):
+        dead = self._queued("dead@fine.com")
+        with mock.patch("agent.services.research.address_problem", return_value=""), \
+             mock.patch("requests.get", return_value=self._resp({"result": "invalid"})):
+            self.assertTrue(mailer._drop_bad_address(dead))
+        dead.refresh_from_db()
+        self.assertEqual(dead.status, "failed")
+        self.assertTrue(Suppression.objects.filter(email="dead@fine.com").exists())
+        follow = self._queued("other@fine.com", kind="followup")
+        with mock.patch("agent.services.research.address_problem", return_value=""), \
+             mock.patch("requests.get") as g:
+            self.assertFalse(mailer._drop_bad_address(follow))
+        g.assert_not_called()
+
+
+class BuiltinVerifierTests(TestCase):
+    def setUp(self):
+        verifier._port25_blocked_until["at"] = None
+
+    def _server(self, answers):
+        """answers: list of (code, message) given to successive RCPT questions."""
+        it = iter(answers)
+        return mock.patch("agent.services.verifier._rcpt", side_effect=lambda h, a: next(it))
+
+    @override_settings(EMAIL_VERIFIER="builtin")
+    def test_unknown_user_is_bad(self):
+        with mock.patch("agent.services.verifier._mx_hosts", return_value=["mx.x.com"]), \
+             self._server([(550, "5.1.1 The email account that you tried to reach does not exist")]):
+            self.assertEqual(verifier.check("nobody@x.com")[0], "bad")
+
+    @override_settings(EMAIL_VERIFIER="builtin")
+    def test_accepted_and_random_address_refused_means_ok(self):
+        with mock.patch("agent.services.verifier._mx_hosts", return_value=["mx.x.com"]), \
+             self._server([(250, "ok"), (550, "5.1.1 user unknown")]):
+            self.assertEqual(verifier.check("real@x.com")[0], "ok")
+
+    @override_settings(EMAIL_VERIFIER="builtin")
+    def test_server_that_accepts_everything_is_catch_all(self):
+        with mock.patch("agent.services.verifier._mx_hosts", return_value=["mx.x.com"]), \
+             self._server([(250, "ok"), (250, "ok")]):
+            self.assertEqual(verifier.check("any@x.com")[0], "risky")
+
+    @override_settings(EMAIL_VERIFIER="builtin")
+    def test_policy_rejections_are_not_treated_as_dead_mailboxes(self):
+        with mock.patch("agent.services.verifier._mx_hosts", return_value=["mx.x.com"]), \
+             self._server([(550, "5.7.1 blocked by spam policy, your IP has a bad reputation")]):
+            self.assertEqual(verifier.check("who@x.com")[0], "risky")
+        self.assertEqual(EmailCheck.objects.get(email="who@x.com").verdict, "risky")
+
+    @override_settings(EMAIL_VERIFIER="builtin")
+    def test_blocked_port_25_fails_open_and_stops_trying(self):
+        with mock.patch("agent.services.verifier._mx_hosts", return_value=["mx.x.com"]), \
+             mock.patch("agent.services.verifier._rcpt", side_effect=OSError("timed out")) as r:
+            self.assertEqual(verifier.problem("a@x.com"), "")
+            self.assertEqual(verifier.problem("b@y.com"), "")
+        self.assertEqual(r.call_count, 1)
+        self.assertEqual(EmailCheck.objects.count(), 0)
+
+    @override_settings(EMAIL_VERIFIER="builtin")
+    def test_domain_without_mail_server_is_bad(self):
+        with mock.patch("agent.services.verifier._mx_hosts", return_value=[]):
+            self.assertEqual(verifier.check("a@nowhere.invalid")[0], "bad")

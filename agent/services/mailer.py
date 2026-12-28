@@ -319,6 +319,9 @@ def _drop_bad_address(message: Message) -> bool:
     from . import research
     lead = message.lead
     problem = research.address_problem(lead.email)
+    if not problem and message.kind == Message.Kind.INITIAL:
+        from . import verifier
+        problem = verifier.problem(lead.email)  # paid mailbox check (off unless set up in .env)
     if not problem:
         return False
     message.status = Message.Status.FAILED

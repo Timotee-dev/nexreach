@@ -711,3 +711,14 @@ class ResponseTest(models.Model):
 
     def __str__(self):
         return f"{self.lead.name} ({self.state})"
+
+
+class EmailCheck(models.Model):
+    """Answer from the paid address checker, remembered so each address is only paid for once."""
+    email = models.EmailField(unique=True)
+    verdict = models.CharField(max_length=10)
+    detail = models.CharField(max_length=120, blank=True)
+    checked_at = models.DateTimeField(default=timezone.now)
+
+    def __str__(self):
+        return f"{self.email}: {self.verdict}"
